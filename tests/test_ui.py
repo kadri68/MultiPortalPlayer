@@ -1,0 +1,137 @@
+# -*- coding: utf-8 -*-
+"""اختبارات واجهات FHD (بدون enigma)."""
+import os
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(PROJECT_ROOT))
+sys.path.insert(0, PROJECT_ROOT)
+
+from MultiPortalPlayer.models import Source, SourceType  # noqa: E402
+from MultiPortalPlayer.storage import Storage  # noqa: E402
+from MultiPortalPlayer.player.resume import ResumeManager, key_for_media_item  # noqa: E402
+from MultiPortalPlayer.player.subtitles import SubtitleSettings, SubtitleTrack  # noqa: E402
+from MultiPortalPlayer.providers.media import MediaItem, MediaKind  # noqa: E402
+from MultiPortalPlayer.ui.base_screen import SafeScreen, ENIGMA2_AVAILABLE  # noqa: E402
+from MultiPortalPlayer.ui.portals_screen import PortalScreen  # noqa: E402
+from MultiPortalPlayer.ui.media_screen import MediaScreen  # noqa: E402
+from MultiPortalPlayer.ui.subtitles_screen import SubtitlesScreen  # noqa: E402
+from MultiPortalPlayer.ui.skin_fhd import load_skin_xml, list_skins, FHD_WIDTH, FHD_HEIGHT  # noqa: E402
+
+SKIN_DIR = os.path.join(PROJECT_ROOT, "skin_fhd")
+
+
+def _items():
+    return [
+        MediaItem(id="1", name="World News", kind=MediaKind.LIVE, source_id="s", stream_url="http://x/1", group="News", number=1),
+        MediaItem(id="2", name="Drama Film", kind=MediaKind.MOVIE, source_id="s", stream_url="http://x/2", year="2020", rating=8.0, stream_id="2"),
+        MediaItem(id="3", name="The Show", kind=MediaKind.SERIES, source_id="s", stream_id="3", year="2021"),
+    ]
+
+
+class TestSkin(unittest.TestCase):
+    def test_fhd_resolution(self):
+        self.assertEqual((FHD_WIDTH, FHD_HEIGHT), (1920, 1080))
+
+    def test_xml_files_exist_and_parse(self):
+        names = list_skins()
+        self.assertIn("portal_fhd.xml", names)
+        self.assertIn("media_fhd.xml", names)
+        self.assertIn("subtitles_fhd.xml", names)
+        for name in ("portal_fhd.xml", "media_fhd.xml", "subtitles_fhd.xml", "skin.xml"):
+            path = os.path.join(SKIN_DIR, name)
+            self.assertTrue(os.path.exists(path), name)
+            ET.parse(path)  # صالح XML
+
+    def test_screen_size_fhd(self):
+        for name in ("portal_fhd.xml", "media_fhd.xml", "subtitles_fhd.xml"):
+            root = ET.parse(os.path.join(SKIN_DIR, name)).getroot()
+            self.assertEqual(root.get("size"), "1920,1080", name)
+
+    def test_load_skin_xml(self):
+        xml = load_skin_xml("media_fhd.xml")
+        self.assertIn("MediaScreen", xml)
+
+
+class TestPortalScreen(unittest.TestCase):
+    def test_construct_without_enigma(self):
+        self.assertFalse(ENIGMA2_AVAILABLE)  # في الاختبار لا enigma
+        srcs = [Source(name="P", type=SourceType.STALKER, url="http://x", mac="00:1A:79:AA:BB:CC", id="s1"),
+                Source(name="M", type=SourceType.M3U, url="http://x.m3u", id="s2")]
+        scr = PortalScreen(session=None, sources=srcs)
+        self.assertEqual(scr.title_text, "MultiPortalPlayer")
+        model = scr.model
+        self.assertEqual(model["source_count"], 2)
+        self.assertEqual(len(model["sources"]), 2)
+        self.assertIn("search", model["actions"])
+        self.assertEqual(scr.skin_name, "portal_fhd.xml")
+
+    def test_is_safe_screen(self):
+        self.assertIsInstance(PortalScreen(session=None), SafeScreen)
+
+
+class TestMediaScreen(unittest.TestCase):
+    def test_tabs_filter_sort(self):
+        scr = MediaScreen(session=None, items=_items())
+        # التبويب الافتراضي live
+        self.assertEqual(scr.active_tab, "live")
+        self.assertEqual(scr.model["count"], 1)
+        scr.set_tab("movies"); self.assertEqual(scr.model["count"], 1)
+        scr.set_tab("series"); self.assertEqual(scr.model["count"], 1)
+        scr.set_tab("live")
+        scr.set_filter("nope"); self.assertEqual(scr.model["count"], 0)
+        scr.set_filter(""); scr.set_sort("name")
+
+    def test_resume_options_and_playback(self):
+        with tempfile.TemporaryDirectory() as d:
+            rm = ResumeManager(Storage(d))
+            items = _items()
+            key = key_for_media_item(items[1])
+            rm.save(key, 100.0, duration_seconds=3600.0, name="Drama Film", kind="movie", force=True)
+            scr = MediaScreen(session=None, items=items, resume_manager=rm, player_mode="exteplayer3")
+            opts = scr.resume_options(items[1])
+            self.assertTrue(opts["has_resume"]); self.assertEqual(opts["mode"], "resume")
+            # resume
+            pb_resume = scr.playback_for(items[1], restart=False)
+            self.assertEqual(pb_resume.extra["start_position_seconds"], 100.0)
+            self.assertEqual(pb_resume.extra["resume_mode"], "resume")
+            self.assertTrue(pb_resume.service_reference.startswith("5002:"))  # exteplayer3
+            # restart من البداية
+            pb_restart = scr.playback_for(items[1], restart=True)
+            self.assertEqual(pb_restart.extra["start_position_seconds"], 0.0)
+            self.assertEqual(pb_restart.extra["resume_mode"], "restart")
+
+    def test_skin_name(self):
+        self.assertEqual(MediaScreen(session=None, items=[]).skin_name, "media_fhd.xml")
+
+
+class TestSubtitlesScreen(unittest.TestCase):
+    def test_controls(self):
+        scr = SubtitlesScreen(session=None, settings=SubtitleSettings(), tracks=[SubtitleTrack(id="t1", name="Eng", path="/x.srt")])
+        self.assertTrue(scr.settings.enabled)
+        self.assertFalse(scr.toggle())  # تعطيل
+        scr.set_language("ar"); self.assertEqual(scr.settings.language, "ar")
+        scr.set_delay_ms(200); self.assertEqual(scr.settings.delay_ms, 200)
+        self.assertEqual(scr.adjust_delay_ms(50), 250)
+        self.assertEqual(scr.adjust_font_size(5), scr.settings.font_size)
+        scr.set_color("yellow"); scr.set_position("top")
+        scr.select_track("t1"); self.assertEqual(scr.settings.subtitle_path, "/x.srt")
+        m = scr.model
+        self.assertEqual(m["track_count"], 1)
+        self.assertIn("subdl_search", m["actions"])
+        self.assertIn("embedded", m["actions"])
+        self.assertIn("external", m["actions"])
+
+    def test_subdl_absent_safe(self):
+        scr = SubtitlesScreen(session=None, subdl=None)
+        self.assertEqual(scr.search_subdl("x"), [])
+
+    def test_skin_name(self):
+        self.assertEqual(SubtitlesScreen(session=None).skin_name, "subtitles_fhd.xml")
+
+
+if __name__ == "__main__":
+    unittest.main()

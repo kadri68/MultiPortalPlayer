@@ -1,0 +1,346 @@
+# -*- coding: utf-8 -*-
+"""
+طبقة روابط التشغيل (player.stream_url).
+
+تجهيز/بناء/تمرير روابط البث إلى **مشغلات Enigma2**، وتوليد مرجع خدمة
+`eServiceReference`، مع دعم تحديد وضع المشغل وتمرير ترويسات/معطيات إضافية
+**بأمان**، و**بدون كسر البيئة عند غياب وحدات `enigma`** (اختبار سطح مكتب/Termux).
+
+أوضاع المشغل (`PlayerMode`):
+- `AUTO`        : اكتشاف تلقائي (إن وُجد ServiceApp/exteplayer3 → exteplayer3، وإلا مشغل النظام)؛ بلا `enigma` → SYSTEM.
+- `EXTEPLAYER3` : ServiceApp exteplayer3، نوع خدمة **5002**.
+- `GSTPLAYER`   : ServiceApp gstplayer، نوع خدمة **5001**.
+- `SYSTEM`      : مشغل Enigma2 القياسي، نوع خدمة **4097** (`eServiceReference`).
+
+يبني على `MediaItem` (المرحلة 2) + روابط نصية. Python 3.8+، بدون تبعيات خارجية.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Dict, List, Optional, Union
+from urllib.parse import quote
+
+try:
+    from ..providers.media import MediaItem
+    from ..providers.http_client import run_async
+except ImportError:  # pragma: no cover
+    from providers.media import MediaItem  # type: ignore
+    from providers.http_client import run_async  # type: ignore
+
+__all__ = [
+    "PlayerMode", "StreamPlayback", "PLAYER_SERVICE_TYPES",
+    "resolve_player_mode", "escape_service_url", "append_headers_to_url",
+    "build_service_reference", "service_reference_with_headers",
+    "enigma_service_reference", "play", "make_playback",
+    "from_media_item", "resolve_player_url", "normalize_stream_url",
+    "SYSTEM_SERVICE_TYPE", "EXTEPLAYER3_SERVICE_TYPE", "GSTPLAYER_SERVICE_TYPE",
+]
+
+SYSTEM_SERVICE_TYPE = 4097
+EXTEPLAYER3_SERVICE_TYPE = 5002
+GSTPLAYER_SERVICE_TYPE = 5001
+
+PLAYER_SERVICE_TYPES: Dict["PlayerMode", int] = {}  # يُملأ بعد تعريف الـ enum
+
+# ترويسات شائعة يمرّرها Enigma2/exteplayer3
+HEADER_USER_AGENT = "User-Agent"
+HEADER_REFERER = "Referer"
+
+
+class PlayerMode(str, Enum):
+    AUTO = "auto"
+    EXTEPLAYER3 = "exteplayer3"
+    GSTPLAYER = "gstplayer"
+    SYSTEM = "system"
+
+    @classmethod
+    def from_value(cls, value: Any) -> "PlayerMode":
+        if isinstance(value, cls):
+            return value
+        if value is None:
+            return cls.AUTO
+        t = str(value).strip().lower().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "auto": cls.AUTO, "": cls.AUTO, "detect": cls.AUTO,
+            "exteplayer3": cls.EXTEPLAYER3, "exteplayer": cls.EXTEPLAYER3, "serviceapp": cls.EXTEPLAYER3,
+            "5002": cls.EXTEPLAYER3,
+            "gstplayer": cls.GSTPLAYER, "gstreamer": cls.GSTPLAYER, "5001": cls.GSTPLAYER,
+            "system": cls.SYSTEM, "default": cls.SYSTEM, "e2": cls.SYSTEM, "standard": cls.SYSTEM,
+            "4097": cls.SYSTEM, "eservicereference": cls.SYSTEM,
+        }
+        return aliases.get(t, cls.AUTO)
+
+    def __str__(self) -> str:  # pragma: no cover
+        return self.value
+
+
+PLAYER_SERVICE_TYPES.update({
+    PlayerMode.EXTEPLAYER3: EXTEPLAYER3_SERVICE_TYPE,
+    PlayerMode.GSTPLAYER: GSTPLAYER_SERVICE_TYPE,
+    PlayerMode.SYSTEM: SYSTEM_SERVICE_TYPE,
+    PlayerMode.AUTO: SYSTEM_SERVICE_TYPE,
+})
+
+
+@dataclass
+class StreamPlayback:
+    """تمثيل تشغيل جاهز."""
+    url: str
+    name: str = ""
+    headers: Dict[str, str] = field(default_factory=dict)
+    mode: PlayerMode = PlayerMode.AUTO
+    service_type: int = SYSTEM_SERVICE_TYPE
+    service_reference: str = ""
+    url_with_headers: str = ""
+    service_reference_with_headers: str = ""
+    subtitles: List[Any] = field(default_factory=list)   # مسارات/مسارات ترجمة
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.mode = PlayerMode.from_value(self.mode)
+        if not self.service_reference:
+            self.service_reference = build_service_reference(
+                self.url, name=self.name, mode=self.mode, service_type=self.service_type, headers=None)
+        if not self.url_with_headers:
+            self.url_with_headers = append_headers_to_url(self.url, self.headers) if self.headers else self.url
+        if not self.service_reference_with_headers:
+            self.service_reference_with_headers = build_service_reference(
+                self.url, name=self.name, mode=self.mode, service_type=self.service_type,
+                headers=self.headers, inline_headers=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "url": self.url, "name": self.name, "headers": self.headers,
+            "mode": self.mode.value, "service_type": self.service_type,
+            "service_reference": self.service_reference,
+            "url_with_headers": self.url_with_headers,
+            "service_reference_with_headers": self.service_reference_with_headers,
+            "subtitles": self.subtitles, "extra": self.extra,
+        }
+
+
+# ---------------------------------------------------------------------------
+# وضع المشغل
+# ---------------------------------------------------------------------------
+
+def _serviceapp_available() -> bool:
+    try:
+        from enigma import eServiceReference  # noqa: F401
+        import importlib
+        # ServiceApp غالباً plugin؛ لا نفشل إن لم يُستورَد
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_player_mode(mode: Union[str, PlayerMode, None] = None) -> PlayerMode:
+    """تحديد وضع المشغل؛ `auto` يختار exteplayer3 إن توفّر ServiceApp، وإلا SYSTEM."""
+    pm = PlayerMode.from_value(mode)
+    if pm is not PlayerMode.AUTO:
+        return pm
+    return PlayerMode.EXTEPLAYER3 if _serviceapp_available() else PlayerMode.SYSTEM
+
+
+def service_type_for(mode: Union[str, PlayerMode, None], service_type: Optional[int] = None) -> int:
+    if service_type is not None:
+        return int(service_type)
+    pm = resolve_player_mode(mode)
+    return PLAYER_SERVICE_TYPES.get(pm, SYSTEM_SERVICE_TYPE)
+
+
+# ---------------------------------------------------------------------------
+# تهيئة الروابط + الترويسات
+# ---------------------------------------------------------------------------
+
+def normalize_stream_url(url: Optional[str]) -> str:
+    """تنظيف الرابط (مسافات/اقتباسات)."""
+    if url is None:
+        return ""
+    return str(url).strip().strip('"').strip("'").strip()
+
+
+def escape_service_url(url: str, safe: str = "") -> str:
+    """تهريب رابط الخدمة لحقل URL في eServiceReference."""
+    return quote(normalize_stream_url(url), safe=safe)
+
+
+def _safe_header_value(value: Any) -> str:
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("|", " ")
+    return quote(text, safe="")
+
+
+def append_headers_to_url(url: str, headers: Optional[Dict[str, str]]) -> str:
+    """
+    إضافة ترويسات بأسلوب Kodi/exteplayer3: `url|K=V&K=V`. (آمن؛ لا يكسر البيئة.)
+    """
+    url = normalize_stream_url(url)
+    if not headers:
+        return url
+    pairs = []
+    for k, v in headers.items():
+        if v is None:
+            continue
+        pairs.append("%s=%s" % (_safe_header_value(k), _safe_header_value(v)))
+    if not pairs:
+        return url
+    return url + "|" + "&".join(pairs)
+
+
+def _collect_headers(headers: Optional[Dict[str, str]],
+                     user_agent: Optional[str] = None,
+                     referer: Optional[str] = None) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if headers:
+        out.update({str(k): str(v) for k, v in headers.items() if v is not None})
+    if user_agent:
+        out[HEADER_USER_AGENT] = user_agent
+    if referer:
+        out[HEADER_REFERER] = referer
+    return out
+
+
+def _escape_service_name(name: Optional[str]) -> str:
+    text = (name or "").replace("\r", " ").replace("\n", " ").replace(":", " ").strip()
+    return quote(text, safe="")
+
+
+def build_service_reference(url: str, *, name: str = "", mode: Union[str, PlayerMode, None] = None,
+                            service_type: Optional[int] = None, headers: Optional[Dict[str, str]] = None,
+                            inline_headers: bool = False, user_agent: Optional[str] = None,
+                            referer: Optional[str] = None) -> str:
+    """
+    بناء سلسلة `eServiceReference`:
+    `TYPE:0:1:0:0:0:0:0:0:0:ESCAPED_URL:NAME`.
+
+    مع `inline_headers=True` تُلحَق الترويسات بنمط Kodi قبل التهريب (`url|K=V&K=V`).
+    """
+    base_url = normalize_stream_url(url)
+    hdrs = _collect_headers(headers, user_agent=user_agent, referer=referer)
+    if inline_headers and hdrs:
+        ref_url = append_headers_to_url(base_url, hdrs)
+    else:
+        ref_url = base_url
+    stype = service_type_for(mode, service_type)
+    escaped = escape_service_url(ref_url, safe="|" if inline_headers else "")
+    escaped_name = _escape_service_name(name)
+    return "%d:0:1:0:0:0:0:0:0:0:%s:%s" % (stype, escaped, escaped_name)
+
+
+def service_reference_with_headers(url: str, headers: Optional[Dict[str, str]], *,
+                                   name: str = "", mode: Union[str, PlayerMode, None] = None,
+                                   service_type: Optional[int] = None,
+                                   user_agent: Optional[str] = None, referer: Optional[str] = None) -> str:
+    """مرجع خدمة مع تمرير الترويسات بأسلوب Kodi."""
+    return build_service_reference(url, name=name, mode=mode, service_type=service_type,
+                                   headers=headers, inline_headers=True,
+                                   user_agent=user_agent, referer=referer)
+
+
+def enigma_service_reference(url: str, *, name: str = "", mode: Union[str, PlayerMode, None] = None,
+                             service_type: Optional[int] = None, headers: Optional[Dict[str, str]] = None,
+                             inline_headers: bool = False, user_agent: Optional[str] = None,
+                             referer: Optional[str] = None) -> Any:
+    """
+    بناء كائن `enigma.eServiceReference` إن وُجدت وحدة `enigma`؛ وإلا يُعاد
+    نص المرجع (لا يُكسر التشغيل على سطح المكتب/Termux).
+    """
+    ref_str = build_service_reference(url, name=name, mode=mode, service_type=service_type,
+                                      headers=headers, inline_headers=inline_headers,
+                                      user_agent=user_agent, referer=referer)
+    try:
+        from enigma import eServiceReference
+    except Exception:  # noqa: BLE001
+        return ref_str
+    try:
+        return eServiceReference(ref_str)
+    except Exception:  # noqa: BLE001
+        return ref_str
+
+
+# ---------------------------------------------------------------------------
+# بناء التشغيل من MediaItem / روابط
+# ---------------------------------------------------------------------------
+
+def make_playback(url: str, *, name: str = "", headers: Optional[Dict[str, str]] = None,
+                  mode: Union[str, PlayerMode, None] = None, service_type: Optional[int] = None,
+                  user_agent: Optional[str] = None, referer: Optional[str] = None,
+                  subtitles: Optional[List[Any]] = None, extra: Optional[Dict[str, Any]] = None,
+                  **_: Any) -> StreamPlayback:
+    """بناء `StreamPlayback` من رابط + خيارات."""
+    hdrs = _collect_headers(headers, user_agent=user_agent, referer=referer)
+    pm = resolve_player_mode(mode)
+    stype = service_type_for(pm, service_type)
+    return StreamPlayback(
+        url=normalize_stream_url(url), name=name, headers=hdrs, mode=pm, service_type=stype,
+        subtitles=list(subtitles or []), extra=dict(extra or {}),
+    )
+
+
+def from_media_item(item: MediaItem, *, mode: Union[str, PlayerMode, None] = None,
+                    headers: Optional[Dict[str, str]] = None, service_type: Optional[int] = None,
+                    user_agent: Optional[str] = None, referer: Optional[str] = None,
+                    stream_url: Optional[str] = None) -> StreamPlayback:
+    """تحويل `MediaItem` (مرحلة 2) إلى `StreamPlayback`."""
+    url = stream_url or item.stream_url or ""
+    hdrs = dict(item.headers or {})
+    if headers:
+        hdrs.update(headers)
+    name = item.name
+    return make_playback(
+        url, name=name, headers=hdrs, mode=mode, service_type=service_type,
+        user_agent=user_agent, referer=referer,
+        extra={"kind": item.kind.value, "source_id": item.source_id, "provider": item.provider,
+               "id": item.id, "stream_id": item.stream_id},
+    )
+
+
+def resolve_player_url(item_or_url: Union[MediaItem, str, None], *, provider: Any = None,
+                       mode: Union[str, PlayerMode, None] = None, headers: Optional[Dict[str, str]] = None,
+                       service_type: Optional[int] = None, user_agent: Optional[str] = None,
+                       referer: Optional[str] = None, type_: Optional[str] = None) -> StreamPlayback:
+    """
+    حلّ الرابط النهائي ثم بناء `StreamPlayback`.
+
+    إن مُرِّر `MediaItem` بـ `cmd` وبلا `stream_url` ومع `provider` (Stalker)،
+    يُستخدم `provider.resolve_stream_url(...)`.
+    """
+    item: Optional[MediaItem] = item_or_url if isinstance(item_or_url, MediaItem) else None
+    url: Optional[str] = None
+    if item is not None:
+        url = item.stream_url
+        if not url and provider is not None and hasattr(provider, "resolve_stream_url"):
+            resolved = provider.resolve_stream_url(item, type_=type_) if type_ else provider.resolve_stream_url(item)
+            url = resolved
+        if not url:
+            url = item.stream_url or item.cmd or ""
+    else:
+        url = normalize_stream_url(item_or_url)
+
+    if item is not None:
+        return from_media_item(item, mode=mode, headers=headers, service_type=service_type,
+                               user_agent=user_agent, referer=referer, stream_url=url)
+    return make_playback(url or "", mode=mode, headers=headers, service_type=service_type,
+                         user_agent=user_agent, referer=referer)
+
+
+def play(session: Any, playback: Union[StreamPlayback, str], *, use_headers_reference: bool = False,
+         stalker_provider: Any = None) -> bool:
+    """
+    تشغيل عبر Enigma2 `session.nav.playService(eServiceReference)`.
+
+    بدون وحدات `enigma`/جلسة → لا يُكسر؛ يُعاد `False`. (مرجع الخدمة موجود في `playback`.)
+    """
+    if isinstance(playback, str):
+        playback = make_playback(playback)
+    ref = enigma_service_reference(
+        playback.url, name=playback.name, mode=playback.mode, service_type=playback.service_type,
+        headers=playback.headers, inline_headers=use_headers_reference,
+    )
+    try:
+        nav = session.nav  # type: ignore[attr-defined]
+        nav.playService(ref)
+        return True
+    except Exception:  # noqa: BLE001
+        return False

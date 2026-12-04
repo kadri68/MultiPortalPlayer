@@ -1,0 +1,21 @@
+# ============================================================
+#  نموذج ملف TXT للمصادر (سطر واحد = مصدر واحد)
+#  التعليقات تبدأ بـ # أو ; أو // والأسطر الفارغة تُتجاهل
+# ============================================================
+
+# --- (أ) رابط مجرّد ---
+http://your-portal.example/c                                  # بوابة Stalker (اكتشاف تلقائي)
+http://your-server.example/playlist.m3u8                      # قائمة M3U (اكتشاف من الامتداد)
+/path/to/local/playlist.m3u                                   # ملف M3U محلي
+
+# --- (ب) name | url ---
+بوابتي | http://your-portal.example/c
+
+# --- (ج) name | type | url | mac | token | profile | username | password | epg_url ---
+بوابة Stalker | stalker | http://your-portal.example/c | 00:1A:79:XX:XX:XX | TOKEN | 1
+خادم Xtream   | xtream  | http://your-xtream.example        |             |        |   | USERNAME | PASSWORD
+
+# --- (د) أزواج key=value ---
+name=بوابتي, type=stalker, portal=http://your-portal.example/c, mac=00:1A:79:XX:XX:XX, token=TOKEN, profile=1
+name=Xtream, type=xtream, server=http://your-xtream.example, username=USERNAME, password=PASSWORD
+name=M3U, type=m3u, url=http://your-server.example/playlist.m3u8, epg=http://your-server.example/epg.xml

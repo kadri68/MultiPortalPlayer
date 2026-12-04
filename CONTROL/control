@@ -1,0 +1,13 @@
+Package: MultiPortalPlayer
+Version: 1.0.0
+Section: extra
+Priority: optional
+Architecture: all
+Maintainer: الأستاذ محمد قادري <kadri68@gmail.com>
+X-Maintainer-Phone: 0662692987
+X-Maintainer-Role: أستاذ مادة الفيزياء، ثانوية محمد الأخضر فيلالي، ولاية غرداية - الجزائر
+Depends: python3
+Description: MultiPortalPlayer — Enigma2 multi-source IPTV plugin
+ Stalker/Ministra + Xtream Codes + M3U/M3U8 + JSON/TXT sources,
+ favorites, resume playback, professional subtitles (incl. SubDL),
+ advanced search, FHD UI. Python 3.8+.

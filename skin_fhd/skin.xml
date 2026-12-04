@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MultiPortalPlayer FHD skin bundle (1920x1080) -->
+<skin name="MultiPortalPlayer-FHD" resolution="1920,1080" version="1.0.0">
+	<colors>
+		<color name="background" value="#1A1A2E" />
+		<color name="panel" value="#16213E" />
+		<color name="accent" value="#0F3460" />
+		<color name="highlight" value="#E94560" />
+		<color name="text" value="#EAEAEA" />
+		<color name="muted" value="#A0A0B0" />
+	</colors>
+	<fonts>
+		<font name="Regular" filename="nmsbd.ttf" scale="100" />
+	</fonts>
+	<!-- شاشات -->
+	<screen name="PortalScreen" include="portal_fhd.xml" />
+	<screen name="MediaScreen" include="media_fhd.xml" />
+	<screen name="SubtitlesScreen" include="subtitles_fhd.xml" />
+</skin>

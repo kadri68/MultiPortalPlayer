@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MultiPortalPlayer — FHD 1920x1080 — التحكم بالترجمة -->
+<screen name="SubtitlesScreen" position="0,0" size="1920,1080" title="الترجمة" backgroundColor="#1A1A2E">
+	<eLabel position="0,0" size="1920,90" backgroundColor="#16213E" zPosition="-1" />
+	<widget name="title" position="40,20" size="1840,50" font="Regular;38" foregroundColor="#EAEAEA" backgroundColor="#16213E" transparent="1" valign="center" />
+	<!-- حالة الترجمة -->
+	<widget name="status" position="60,120" size="1800,56" font="Regular;30" foregroundColor="#E94560" valign="center" />
+	<!-- قائمة المسارات / نتائج SubDL -->
+	<widget name="list" position="60,210" size="1800,640" scrollbarMode="showOnDemand" font="Regular;32" itemHeight="72" />
+	<!-- معاينة الإعدادات -->
+	<widget name="settings" position="60,880" size="1800,100" font="Regular;28" foregroundColor="#A0A0B0" valign="center" />
+	<eLabel text="OK: اختيار    GREEN: بحث SubDL    YELLOW: مدمجة/خارجية    RED: تفعيل/تعطيل    تأخير: +/-    حجم: +/-" position="60,1010" size="1800,50" font="Regular;26" foregroundColor="#A0A0B0" halign="center" valign="center" />
+</screen>

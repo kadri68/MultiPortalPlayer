@@ -1,0 +1,28 @@
+{
+  "sources": [
+    {
+      "name": "Stalker Demo",
+      "type": "stalker",
+      "portal": "http://portal.example/c",
+      "mac": "00-1a-79-aa-bb-cc",
+      "token": "DEMO_TOKEN",
+      "profile": "1",
+      "timezone": "Europe/London",
+      "language": "en"
+    },
+    {
+      "name": "Xtream Demo",
+      "type": "xtream",
+      "server": "http://xtream.example",
+      "username": "demo",
+      "password": "demo123",
+      "enabled": true
+    },
+    {
+      "name": "M3U Demo",
+      "type": "m3u",
+      "url": "http://example.com/playlist.m3u8",
+      "epg_url": "http://example.com/epg.xml"
+    }
+  ]
+}

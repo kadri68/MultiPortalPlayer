@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MultiPortalPlayer — FHD 1920x1080 — معلومات المطور (الهاتف LTR) -->
+<screen name="AboutScreen" position="0,0" size="1920,1080" title="معلومات المطور" backgroundColor="#1A1A2E">
+	<eLabel position="0,0" size="1920,90" backgroundColor="#16213E" zPosition="-1" />
+	<widget name="title" position="40,20" size="1840,50" font="Regular;38" foregroundColor="#EAEAEA" backgroundColor="#16213E" transparent="1" valign="center" halign="right" />
+	<!-- بطاقة المطور -->
+	<eLabel position="120,160" size="1680,560" backgroundColor="#16213E" zPosition="-1" />
+	<widget name="name" position="180,210" size="1560,64" font="Regular;44" foregroundColor="#E94560" halign="right" valign="center" />
+	<widget name="role" position="180,300" size="1560,56" font="Regular;34" foregroundColor="#EAEAEA" halign="right" valign="center" />
+	<widget name="school" position="180,380" size="1560,50" font="Regular;32" foregroundColor="#A0A0B0" halign="right" valign="center" />
+	<widget name="region" position="180,450" size="1560,50" font="Regular;32" foregroundColor="#A0A0B0" halign="right" valign="center" />
+	<widget name="email" position="180,530" size="1560,50" font="Regular;32" foregroundColor="#EAEAEA" halign="left" valign="center" />
+	<!-- الهاتف LTR (لا ينعكس في العربي) -->
+	<eLabel text="الهاتف" position="180,610" size="300,50" font="Regular;32" foregroundColor="#A0A0B0" halign="right" valign="center" />
+	<widget name="phone" position="520,610" size="1200,50" font="Regular;36" foregroundColor="#EAEAEA" halign="left" valign="center" noWrap="1" />
+	<eLabel text="OK/EXIT: رجوع" position="60,1010" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
+</screen>

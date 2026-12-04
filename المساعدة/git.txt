@@ -1,0 +1,10 @@
+git init
+git add -A
+git commit -m "MultiPortalPlayer 1.0.0: developer info, SubDL, Arabic M3U, GitHub Actions & IPK"
+git branch -M main
+git remote add origin https://github.com/<USERNAME>/MultiPortalPlayer.git
+git push -u origin main
+
+git tag -a v1.0.0 -m "Release v1.0.0"
+git push origin v1.0.0
+

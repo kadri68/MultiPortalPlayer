@@ -1,0 +1,10 @@
+#EXTM3U url-tvg="http://epg.example/guide.xml" x-tvg-url="http://epg.example/guide2.xml"
+#EXTINF:-1 tvg-id="news1" tvg-name="World News" tvg-logo="http://img.example/news.png" group-title="News" tvg-chno="1",World News HD
+#EXTVLCOPT:http-user-agent=MultiPortalPlayer
+http://stream.example/news.m3u8
+#EXTINF:-1 tvg-id="sport1" tvg-logo="http://img.example/sport.png" group-title="Sports",Sports Arena
+http://stream.example/sport.m3u8
+#EXTGRP:Movies
+#EXTINF:7200,Example Movie
+#EXTHTTP:{"User-Agent":"MultiPortalPlayer","Referer":"http://stream.example/"}
+http://stream.example/movie.mp4

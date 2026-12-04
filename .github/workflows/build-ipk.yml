@@ -1,0 +1,84 @@
+name: Build IPK
+
+# بناء حزمة Enigma2 .ipk + إصدار Release على GitHub.
+# - على push/PR: تشغيل الاختبارات + بناء + رفع artifact.
+# - على tag v*: كذلك إنشاء GitHub Release وإرفاق dist/*.ipk.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run unittest suite
+        run: python3 -m unittest discover -s tests
+      - name: Shell syntax check
+        run: sh -n build_ipk.sh
+
+  build-ipk:
+    name: Build .ipk
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Determine version
+        id: ver
+        run: |
+          V="1.0.0"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build IPK
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          OUTPUT_DIR: dist
+        run: sh build_ipk.sh
+
+      - name: Show IPK contents
+        run: |
+          ls -l dist
+          ipk=$(ls dist/*.ipk | head -1)
+          ar t "$ipk"
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiPortalPlayer-ipk
+          path: dist/*.ipk
+          if-no-files-found: error
+
+      # إنشاء Release على tag v*
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: MultiPortalPlayer ${{ steps.ver.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: dist/*.ipk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

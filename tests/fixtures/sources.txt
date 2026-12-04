@@ -1,0 +1,12 @@
+# مصادر اختبارية — تعليقات تبدأ بـ #
+# (1) رابط مجرّد M3U
+http://example.com/list.m3u8
+
+# (2) name | url
+Simple Portal | http://portal.example/c
+
+# (3) name | type | url | mac | token | profile | username | password | epg_url
+Stalker Pipe | stalker | http://portal.example/c | 00:1A:79:AA:BB:CC | TOKEN | profile1 | | | http://epg.example/x.xml
+
+# (4) key=value
+name=Xtream KV, type=xtream, server=http://xtream.example, username=u, password=p

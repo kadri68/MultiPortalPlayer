@@ -1,0 +1,33 @@
+{
+  "sources": [
+    {
+      "name": "بوابة Stalker نموذجية",
+      "type": "stalker",
+      "portal": "http://your-portal.example/c",
+      "mac": "00:1A:79:XX:XX:XX",
+      "token": "YOUR_TOKEN_OR_EMPTY",
+      "profile": "1",
+      "timezone": "Europe/London",
+      "language": "en",
+      "enabled": true
+    },
+    {
+      "name": "خادم Xtream نموذجي",
+      "type": "xtream",
+      "server": "http://your-xtream.example",
+      "username": "YOUR_USERNAME",
+      "password": "YOUR_PASSWORD"
+    },
+    {
+      "name": "قائمة M3U نموذجية",
+      "type": "m3u",
+      "url": "http://your-server.example/playlist.m3u8",
+      "epg_url": "http://your-server.example/epg.xml"
+    },
+    {
+      "name": "ملف M3U محلي",
+      "type": "m3u",
+      "url": "/path/to/local/playlist.m3u"
+    }
+  ]
+}

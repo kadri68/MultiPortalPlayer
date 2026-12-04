@@ -1,0 +1,9 @@
+#EXTM3U url-tvg="http://epg.example/guide.xml" x-tvg-url="http://epg2.example/x.xml"
+#EXTINF:-1 tvg-id="ch1" tvg-name="Channel One" tvg-logo="http://img.example/1.png" group-title="News" tvg-chno="1",Channel One HD
+#EXTVLCOPT:http-user-agent=MyAgent
+http://stream.example/1.m3u8
+#EXTINF:-1 tvg-id="ch2" tvg-logo="http://img.example/2.png" group-title="Sports",Sports Channel
+http://stream.example/2.m3u8
+#EXTGRP:Movies
+#EXTINF:3600,A Movie
+http://stream.example/movie.mp4
