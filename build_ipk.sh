@@ -136,7 +136,10 @@ echo "2.0" > "$TMP_WORK/debian-binary"
 ( cd "$DATA_DIR" && "$TAR" --owner=0 --group=0 -czf "$TMP_WORK/data.tar.gz" . ) 2>/dev/null \
     || ( cd "$DATA_DIR" && "$TAR" -czf "$TMP_WORK/data.tar.gz" . )
 
-OUT_IPK="$OUTPUT_DIR/$IPK_NAME"
+# OUTPUT_DIR مطلق (مهم داخل `cd "$TMP_WORK"`؛ يعمل مع OUTPUT_DIR نسبي مثل `dist`)
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR_ABS=$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)
+OUT_IPK="$OUTPUT_DIR_ABS/$IPK_NAME"
 rm -f "$OUT_IPK"
 
 ( cd "$TMP_WORK" && "$AR" r "$OUT_IPK" debian-binary control.tar.gz data.tar.gz )
