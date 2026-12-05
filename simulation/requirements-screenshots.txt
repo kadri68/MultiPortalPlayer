@@ -1,0 +1,5 @@
+# اختياري لمحاكاة لقطات الشاشة (التطبيق نفسه لا يحتاج تبعيات للمرحلة 1-4)
+# التشغيل: python3 -m pip install -r simulation/requirements-screenshots.txt
+Pillow>=10
+arabic-reshaper>=3
+python-bidi==0.4.2

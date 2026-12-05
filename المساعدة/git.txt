@@ -2,9 +2,15 @@ git init
 git add -A
 git commit -m "MultiPortalPlayer 1.0.0: developer info, SubDL, Arabic M3U, GitHub Actions & IPK"
 git branch -M main
-git remote add origin https://github.com/<USERNAME>/MultiPortalPlayer.git
+git remote add origin https://github.com/<kadri68>/MultiPortalPlayer.git
 git push -u origin main
 
 git tag -a v1.0.0 -m "Release v1.0.0"
 git push origin v1.0.0
+
+
+
+
+اريد انشاء محاكاه تجريبيه للتطبيق على غيتاب مع وضع صور لقطات الشاشه في الموقع من اجل متابعه والتاكد من نجاح التطبيق 
+كما ايضا وضع صور لقطات شاشه في مجلد التطبيق الحالي
 

@@ -172,6 +172,29 @@ items = up.items(); news = up.filter_group("News")
 
 ---
 
+---
+
+## محاكاة تجريبية + لقطات شاشة (على GitHub + المجلد الحالي)
+
+**محاكاة headless بدون Enigma2** (`simulation/`): تشغيل الشاشات فعلياً على نموذج موحّد + مصادر + بحث + مفضلة + استئناف + ترجمة، تفحص نجاح التطبيق، تكتب `simulation/output/simulation_report.json`, وتولّد **لقطات FHD 1920x1080 عربية RTL**.
+
+```sh
+# المحاكاة + اللقطات
+python3 -m simulation.simulate            # أو python3 simulation/simulate.py
+# للصور PNG (اختياري، التطبيق نفسه بلا تبعيات):
+python3 -m pip install -r simulation/requirements-screenshots.txt
+```
+**المخرجات:** `screenshots/01_portals.{png,svg}`, `02_media`, `03_subtitles`, `04_about` + `screenshots/screenshots.json`. **في المجلد الحالي** `screenshots/` و**على GitHub** داخل المستودع (+ README أدناه). 
+> ملاحظة صريحة: اللقطات **مولّدة من نموذج الشاشة headless**، وليست التقاطاً من **Enigma2 حي**؛ البث الحي غير مضمون؛ المصدر العربي يسقط آمناً. النموذج المساعد هنا لا يستطيع عرض الصور. `PNG` يعتمد `Pillow`+`arabic-reshaper`+`python-bidi` (لا `raqm`)؛ **`SVG` عربي RTL بلا تبعيات**.
+
+### لقطات الشاشة
+![البوابات والمصادر](screenshots/01_portals.png)
+![القنوات/الأفلام/المسلسلات](screenshots/02_media.png)
+![الترجمة](screenshots/03_subtitles.png)
+![معلومات المطور](screenshots/04_about.png)
+
+---
+
 ## المساهمة والتطوير على GitHub
 
 المشروع نظيف ومعياري؛ التطوير المستمر عبر GitHub. لا تحذف/تستبدل ملفات؛ تغييرات صغيرة قابلة للمراجعة؛ اختبر كل تغيير.

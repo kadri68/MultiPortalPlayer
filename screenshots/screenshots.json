@@ -1,0 +1,17 @@
+{
+  "app": "MultiPortalPlayer",
+  "resolution": "1920x1080",
+  "rtl": true,
+  "language": "ar",
+  "note": "لقطات مولّدة من نموذج الشاشة headless، وليست التقاطاً من Enigma2 حي",
+  "files": [
+    "01_portals.png",
+    "01_portals.svg",
+    "02_media.png",
+    "02_media.svg",
+    "03_subtitles.png",
+    "03_subtitles.svg",
+    "04_about.png",
+    "04_about.svg"
+  ]
+}
