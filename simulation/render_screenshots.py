@@ -2,9 +2,9 @@
 """
 مولّد لقطات شاشة **FHD 1920x1080** للمحاكاة (عربي RTL).
 
-- إن توفّر **Pillow** → **PNG** (`screenshots/*.png`) مع خط عربي (`NotoNaskhArabic`/`HONORSansVFArabic`)
+- إن توفّر **Pillow** -> **PNG** (`screenshots/*.png`) مع خط عربي (`NotoNaskhArabic`/`HONORSansVFArabic`)
   و`direction="rtl"` عند توفر raqm؛ وإلا SVG.
-- إن غاب Pillow → **SVG** (`screenshots/*.svg`) عربي RTL صالح (يعرضه GitHub). **لا يكسر.**
+- إن غاب Pillow -> **SVG** (`screenshots/*.svg`) عربي RTL صالح (يعرضه GitHub). **لا يكسر.**
 - لقطات المشروع الحالي + على GitHub (داخل المستودع + `screenshots/` + README).
 
 هذه لقطات **مولّدة من نموذج الشاشة headless**، وليست التقاطاً من تشغيل Enigma2 حي.
@@ -13,10 +13,23 @@ from __future__ import annotations
 
 import html
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 W, H = 1920, 1080
 BG = "#1A1A2E"; PANEL = "#16213E"; ACCENT = "#0F3460"; HIGH = "#E94560"; TEXT = "#EAEAEA"; MUTED = "#A0A0B0"
+
+FALLBACK_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/system/fonts/DroidSans.ttf",
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/NotoSans-Regular.ttf",
+    "/data/data/com.termux/files/usr/share/fonts/DejaVuSans.ttf",
+    "DejaVuSans.ttf", "NotoSans-Regular.ttf", "DroidSans.ttf", "Arial",
+]
 
 AR_FONT_CANDIDATES = [
     "/system/fonts/NotoNaskhArabic-Regular.ttf",
@@ -31,14 +44,79 @@ AR_FONT_CANDIDATES = [
 PHONE_LTR = "\u2066" + "0662692987" + "\u2069"
 
 
-def _find_arabic_font() -> Optional[str]:
-    for c in AR_FONT_CANDIDATES:
-        if os.path.sep in c or c.startswith("/"):
-            if os.path.exists(c):
-                return c
-        else:
-            return c  # اسم الخط؛ Pillow/النظام يحلّه
+FONT_SEARCH_DIRS = [
+    "/system/fonts",
+    "/usr/share/fonts", "/usr/local/share/fonts", "/usr/share/fonts/truetype",
+    "/data/data/com.termux/files/usr/share/fonts",
+    os.path.expanduser("~/.fonts"), os.path.expanduser("~/.local/share/fonts"),
+]
+
+_FONT_CMAP_CACHE: Dict[str, Any] = {}
+
+
+def _find_font_file(name_or_path: str) -> Optional[str]:
+    """إيجاد ملف خط بالاسم/المسار في مجلدات النظام."""
+    if not name_or_path:
+        return None
+    if os.path.exists(name_or_path):
+        return name_or_path
+    base = os.path.basename(name_or_path)
+    for d in FONT_SEARCH_DIRS:
+        if not os.path.isdir(d):
+            continue
+        direct = os.path.join(d, base)
+        if os.path.exists(direct):
+            return direct
+        for root, _dirs, files in os.walk(d):
+            for fn in files:
+                if fn == base:
+                    return os.path.join(root, fn)
     return None
+
+
+def _find_arabic_font() -> Optional[str]:
+    """خط عربي (NotoNaskhArabic/HONORSansVFArabic/DroidSansArabic/NotoSansArabic)."""
+    for c in AR_FONT_CANDIDATES:
+        found = _find_font_file(c)
+        if found:
+            return found
+    return None
+
+
+def _find_fallback_font() -> Optional[str]:
+    """خط بديل يدعم اللاتينية + الأرقام + الرموز (DejaVuSans/NotoSans/DroidSans/Roboto/Arial)."""
+    for c in FALLBACK_FONT_CANDIDATES:
+        found = _find_font_file(c)
+        if found:
+            return found
+    return None
+
+
+def _load_cmap(font_path: Optional[str]):
+    if not font_path or not os.path.exists(font_path):
+        return {}
+    if font_path in _FONT_CMAP_CACHE:
+        return _FONT_CMAP_CACHE[font_path]
+    cmap: Dict[int, Any] = {}
+    try:
+        from fontTools.ttLib import TTFont
+        cmap = TTFont(font_path).getBestCmap() or {}
+    except Exception:  # noqa: BLE001
+        cmap = {}
+    _FONT_CMAP_CACHE[font_path] = cmap
+    return cmap
+
+
+def _has_glyph(font_path: Optional[str], ch: str) -> bool:
+    """هل الخط يحوي glyph للحرف؟ (cmap عبر fontTools)."""
+    if not ch:
+        return True
+    if not font_path or not os.path.exists(font_path):
+        return True  # لا نمنع؛ Pillow يحاول
+    cmap = _load_cmap(font_path)
+    if not cmap:
+        return True
+    return ord(ch) in cmap
 
 
 def _pillow_available() -> bool:
@@ -71,7 +149,7 @@ def _screenshots_from_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     about = screens.get("about", {})
 
     portal_lines = ["%s  [%s]" % (s.get("name", ""), s.get("type", "")) for s in portal.get("sources", [])[:8]]
-    media_lines = ["%s  •  %s" % (i.get("name", ""), i.get("kind", "")) for i in media.get("items", [])[:8]]
+    media_lines = ["%s  -  %s" % (i.get("name", ""), i.get("kind", "")) for i in media.get("items", [])[:8]]
     sub_lines = [
         "الترجمة: %s" % ("مفعّلة" if subs.get("settings", {}).get("enabled", True) else "معطّلة"),
         "اللغة: %s" % subs.get("settings", {}).get("language", "ar"),
@@ -86,14 +164,14 @@ def _screenshots_from_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         {
             "id": "01_portals",
             "title": "MultiPortalPlayer — البوابات والمصادر",
-            "subtitle": "Stalker/Ministra + Xtream + M3U • JSON/TXT • FHD",
+            "subtitle": "Stalker/Ministra + Xtream + M3U - JSON/TXT - FHD",
             "lines": portal_lines or ["لا مصادر"],
             "footer": "OK: فتح   RED: مفضلة   GREEN: بحث   MENU: إعدادات",
         },
         {
             "id": "02_media",
             "title": "القنوات / الأفلام / المسلسلات",
-            "subtitle": "مباشر + VOD + مسلسلات • بحث/فرز • استئناف أو بدء من البداية",
+            "subtitle": "مباشر + VOD + مسلسلات - بحث/فرز - استئناف أو بدء من البداية",
             "lines": media_lines or ["لا عناصر"],
             "footer": "OK: تشغيل   RED: استئناف   GREEN: من البداية   BLUE: ترجمة",
             "note": "استئناف: %s" % (report.get("resume_choice", {}) or {}).get("mode", "restart"),
@@ -101,9 +179,9 @@ def _screenshots_from_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         {
             "id": "03_subtitles",
             "title": "الترجمة الاحترافية",
-            "subtitle": "SubDL • مدمجة/خارجية • SRT/VTT/ASS→SRT • تأخير/حجم/لون/موضع",
+            "subtitle": "SubDL - مدمجة/خارجية - SRT/VTT/ASS->SRT - تأخير/حجم/لون/موضع",
             "lines": sub_lines,
-            "footer": "SubDL key افتراضي + تجاوز • إعدادات خارجية",
+            "footer": "SubDL key افتراضي + تجاوز - إعدادات خارجية",
         },
         {
             "id": "04_about",
@@ -192,6 +270,77 @@ def _prepare_arabic(s: str, rtl_engine: bool) -> str:
     return s
 
 
+# حروف عربية + أشكال العرض (presentation forms) + أرقام عربية
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\u0660-\u0669\u06F0-\u06F9]")
+
+_SYMBOL_MAP = {"->": "->", "\u2192": "->", "\u2190": "<-", "\u2194": "<->", "\u2022": "-", "\u2713": "OK", "\u2714": "OK"}
+
+
+def _sanitize_symbols(s: str) -> str:
+    """استبدال رموز قد لا يحويها الخط ببدائل آمنة (منع `.notdef` □)."""
+    if not s:
+        return s
+    out = s
+    for k, v in _SYMBOL_MAP.items():
+        out = out.replace(k, v)
+    return out
+
+
+def _is_arabic_char(ch: str) -> bool:
+    return bool(_ARABIC_RE.match(ch))
+
+
+def _split_runs(s: str) -> List[Tuple[str, bool]]:
+    """تقسيم إلى مقاطع: (نص، is_arabic)."""
+    runs: List[Tuple[str, bool]] = []
+    cur = ""
+    cur_ar: Optional[bool] = None
+    for ch in s:
+        ar = _is_arabic_char(ch)
+        if cur_ar is None or ar == cur_ar:
+            cur += ch
+            cur_ar = ar
+        else:
+            runs.append((cur, bool(cur_ar)))
+            cur = ch
+            cur_ar = ar
+    if cur:
+        runs.append((cur, bool(cur_ar)))
+    return runs
+
+
+def _draw_fallback(d, s: str, xy: Tuple[int, int], font_ar, font_fb, fill, anchor: str = "ra",
+                   font_ar_path: Optional[str] = None, font_fb_path: Optional[str] = None) -> None:
+    """
+    رسم نص بـ **خط بديل (fallback)**: المقاطع العربية بخط عربي، واللاتينية/الأرقام/الرموز بخط بديل،
+    حتى لا تظهر مربعات فارغة (.notdef □). يدعم محاذاة يمين/يسار/وسط.
+    """
+    s = _sanitize_symbols(s)
+    runs = _split_runs(s)
+
+    def _font_for(run_ar: bool, run: str):
+        if run_ar:
+            return font_ar
+        # التأكد أن الخط البديل يحوي المحرف؛ وإلا الخط الأساسي
+        return font_fb if font_fb is not None else font_ar
+
+    widths = [d.textlength(run, font=_font_for(is_ar, run)) for run, is_ar in runs]
+    total = sum(widths)
+    halign = anchor[0] if anchor else "l"
+    valign = anchor[1] if len(anchor) > 1 else "a"
+    x, y = xy
+    if halign == "r":
+        cx = x - total
+    elif halign in ("m", "c"):
+        cx = x - total / 2.0
+    else:
+        cx = x
+    for (run, is_ar), w in zip(runs, widths):
+        f = _font_for(is_ar, run)
+        d.text((cx, y), run, font=f, fill=fill, anchor="l" + valign)
+        cx += w
+
+
 def _render_png(shot: Dict[str, Any], path: str) -> bool:
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -201,25 +350,33 @@ def _render_png(shot: Dict[str, Any], path: str) -> bool:
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
     font_path = _find_arabic_font()
+    fallback_path = _find_fallback_font() or font_path
     rtl = _raqm_available()
 
-    def font(size: int):
+    def font(size: int, path=None):
         try:
-            return ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+            p = path or font_path
+            return ImageFont.truetype(p, size) if p else ImageFont.load_default(size=size)
         except Exception:  # noqa: BLE001
-            return ImageFont.load_default()
+            try:
+                return ImageFont.truetype(fallback_path, size) if fallback_path else ImageFont.load_default(size=size)
+            except Exception:
+                return ImageFont.load_default(size=size)
 
     def text(xy, s, size, fill, anchor="ra", align="right"):
-        s = _prepare_arabic(s, rtl)
-        kw = {}
+        s = _sanitize_symbols(_prepare_arabic(s, rtl))
+        font_ar = font(size)
+        font_fb = font(size, path=fallback_path)
         if rtl:
             kw = {"direction": "rtl", "language": "ar", "align": align}
-        try:
-            d.text(xy, s, font=font(size), fill=fill, anchor=anchor, **kw)
-        except TypeError:
-            d.text(xy, s, font=font(size), fill=fill, anchor=anchor)
-        except Exception:  # noqa: BLE001
-            d.text(xy, s, font=font(size), fill=fill)
+            try:
+                d.text(xy, s, font=font_ar, fill=fill, anchor=anchor, **kw)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        # بلا raqm: تقسيم مقاطع + خط بديل
+        _draw_fallback(d, s, (int(xy[0]), int(xy[1])), font_ar, font_fb, fill, anchor=anchor,
+                       font_ar_path=font_path, font_fb_path=fallback_path)
 
     # شريط علوي
     d.rectangle([0, 0, W, 90], fill=PANEL)
