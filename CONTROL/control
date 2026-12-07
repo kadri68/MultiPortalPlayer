@@ -1,5 +1,5 @@
 Package: MultiPortalPlayer
-Version: 1.0.2
+Version: 1.0.3
 Section: extra
 Priority: optional
 Architecture: armv7ahf-neon

@@ -8,5 +8,6 @@ try:
     from .media_screen import MediaScreen  # noqa: F401
     from .subtitles_screen import SubtitlesScreen  # noqa: F401
     from .about_screen import AboutScreen  # noqa: F401
-except ImportError:  # pragma: no cover
-    pass
+except ImportError as exc:  # pragma: no cover
+    import sys
+    print("[MultiPortalPlayer] UI import failed: %s" % exc, file=sys.stderr)

@@ -26,9 +26,54 @@ try:
 except ImportError:  # pragma: no cover
     from models import Favorite, FavoriteKind, ResumePoint, utc_now  # type: ignore
 
-__all__ = ["Storage", "FavoriteKind"]
+__all__ = ["Storage", "FavoriteKind", "get_writable_data_dir"]
 
 PathLike = Union[str, os.PathLike]
+
+
+DATA_DIR_ENV = "MULTIPORTALPLAYER_DATA_DIR"
+DEFAULT_ETC_DATA_DIR = "/etc/enigma2/MultiPortalPlayer"
+FALLBACK_TMP_DATA_DIR = "/tmp/MultiPortalPlayer"
+
+
+def get_writable_data_dir(create: bool = True) -> str:
+    """
+    مسار بيانات **قابل للكتابة** لـ Enigma2/OpenATV، وليس مساراً نسبياً `.`.
+
+    الترتيب: `MULTIPORTALPLAYER_DATA_DIR` → `/etc/enigma2/MultiPortalPlayer`
+    → `/tmp/MultiPortalPlayer`. يُنشأ المجلد عند `create=True`؛ وإن تعذر
+    الكتابة في مسار يُجرّب المسار التالي. الأخطاء تُجمع وتُرفع إن لم ينجح أي مسار.
+    """
+    env_dir = os.environ.get(DATA_DIR_ENV, "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(os.path.expanduser(env_dir))
+    candidates.extend([DEFAULT_ETC_DATA_DIR, FALLBACK_TMP_DATA_DIR])
+
+    errors = []
+    seen = set()
+    for candidate in candidates:
+        path = os.path.abspath(os.path.expanduser(candidate))
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if create:
+                os.makedirs(path, exist_ok=True)
+            if os.access(path, os.W_OK):
+                return path
+            # `os.access` قد يكون غير كافٍ (root/CIFS)؛ اختبر كتابة فعلية.
+            probe = os.path.join(path, ".write_probe_%d" % threading.get_ident())
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            try:
+                os.unlink(probe)   # حذف ملف probe مؤقت أنشأه هذا التطبيق فقط
+            except OSError as cleanup_exc:
+                errors.append("%s: probe cleanup %s" % (path, cleanup_exc))
+            return path
+        except Exception as exc:  # noqa: BLE001
+            errors.append("%s: %s" % (path, exc))
+    raise OSError("No writable MultiPortalPlayer data directory. Tried: %s; errors=%s" % (candidates, "; ".join(errors)))
 
 
 def _atomic_write_json(path: str, obj: Any) -> None:

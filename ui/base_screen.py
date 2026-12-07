@@ -10,6 +10,11 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
+try:  # package
+    from .crash_logger import append_log, log_exception
+except ImportError:  # pragma: no cover
+    from crash_logger import append_log, log_exception  # type: ignore
+
 # ---------------------------------------------------------------------------
 # توافق Enigma2
 # ---------------------------------------------------------------------------
@@ -22,9 +27,12 @@ except Exception:  # noqa: BLE001
 
 
 def _try(fn, *a, **k):
+    """لا يُبتلع أي خطأ صامتاً؛ يُسجّل traceback ويُعاد None."""
     try:
         return fn(*a, **k)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        name = getattr(fn, "__name__", repr(fn))
+        log_exception("_try:%s" % name, exc)
         return None
 
 
@@ -43,8 +51,13 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         if ENIGMA2_AVAILABLE:
             try:
                 super().__init__(session)  # type: ignore[arg-type]
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log_exception("SafeScreen.Screen.__init__:%s" % self.__class__.__name__, exc)
                 self._enigma = False
+                raise
+        else:
+            append_log("SafeScreen.__init__", "ENIGMA2_AVAILABLE=False; running headless for %s" % self.__class__.__name__)
+        _install_action_map(self)
         self._apply_skin()
 
     # ------------------------------------------------------------------
@@ -52,24 +65,29 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         if not ENIGMA2_AVAILABLE:
             return
 
-        xml = self.load_skin_xml()
-        if not xml:
-            return
-
-        cleaned = _clean_skin_xml(xml)
-        if not cleaned:
-            return
-
-        class_name = self.__class__.__name__
-        # اسم فريد لتجنّب تغلّب شاشة موجودة في `domScreens` على skin المضمّن
-        skin_name = "MultiPortalPlayer_" + class_name
         try:
+            xml = self.load_skin_xml()
+            if not xml:
+                append_log("_apply_skin", "no XML for %s skin_name=%r" % (self.__class__.__name__, self.skin_name))
+                return
+
+            cleaned = _clean_skin_xml(xml)
+            if not cleaned:
+                append_log("_apply_skin", "empty XML for %s" % self.__class__.__name__)
+                return
+
+            class_name = self.__class__.__name__
+            # اسم فريد لتجنّب تغلّب شاشة موجودة في `domScreens` على skin المضمّن
+            skin_name = "MultiPortalPlayer_" + class_name
             self.skinName = skin_name  # type: ignore[attr-defined]
             self.skin = cleaned  # type: ignore[attr-defined]
             self.skin_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skin_fhd") + os.sep  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001
-            return
-        _ensure_components(self, cleaned)
+            _ensure_components(self, cleaned)
+            append_log("_apply_skin", "loaded %s skinName=%s bytes=%d" % (class_name, skin_name, len(cleaned)))
+        except Exception as exc:  # noqa: BLE001
+            log_exception("_apply_skin:%s" % self.__class__.__name__, exc)
+            # Skin failure مسجّل؛ لا نُخفي خطأ بصمت. screen guard في main سيعرض MessageBox.
+            raise
 
     def load_skin_xml(self) -> Optional[str]:
         """قراءة ملف XML الخاص بالشاشة إن وُجد."""
@@ -82,7 +100,8 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 return fh.read()
-        except OSError:
+        except Exception as exc:  # noqa: BLE001
+            log_exception("load_skin_xml:%s" % name, exc)
             return None
 
     # ------------------------------------------------------------------
@@ -106,6 +125,61 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                     _try(setattr, lst, "list", rendered)
                     _try(lst.invalidate)
                 _try(lst.invalidate)
+
+    # ------------------------------------------------------------------
+    def key_ok(self) -> Any:
+        """OK؛ يمكن للشاشات إعادة تعريفه. لا no-op صامت."""
+        append_log("ActionMap.ok", "key_ok base handler on %s" % self.__class__.__name__)
+        return None
+
+    def key_cancel(self) -> Any:
+        """Cancel/Back؛ إغلاق الشاشة آمن."""
+        append_log("ActionMap.cancel", "key_cancel on %s" % self.__class__.__name__)
+        session = getattr(self, "session", None)
+        if session is not None and hasattr(session, "close"):
+            _try(session.close, self)
+        elif hasattr(self, "close"):
+            _try(self.close)  # type: ignore[attr-defined]
+        return None
+
+    def refresh(self) -> None:  # pragma: no cover - يُعاد تعريفه
+        pass
+
+
+def _dispatch_key(screen: Any, key: str) -> Any:
+    handler_name = "key_" + key
+    handler = getattr(screen, handler_name, None)
+    append_log("ActionMap", "key=%s screen=%s handler=%s" % (key, screen.__class__.__name__, handler_name if handler else "none"))
+    if not callable(handler):
+        return None
+    try:
+        return handler()
+    except Exception as exc:  # noqa: BLE001
+        log_exception("ActionMap.%s:%s" % (key, screen.__class__.__name__), exc, show_message=True,
+                      session=getattr(screen, "session", None))
+        return None
+
+
+def _install_action_map(screen: Any) -> None:
+    """ActionMap قياسي OpenATV؛ أزرار مدعومة + safe handlers."""
+    try:
+        from Components.ActionMap import ActionMap
+    except Exception as exc:  # noqa: BLE001
+        log_exception("ActionMap import", exc)
+        return
+
+    keys = ("ok", "cancel", "red", "green", "yellow", "blue", "up", "down", "left", "right", "menu", "info")
+    actions = {key: (lambda key=key: _dispatch_key(screen, key)) for key in keys}
+    try:
+        action_map = ActionMap(
+            ["OkCancelActions", "DirectionActions", "ColorActions", "MenuActions", "InfoActions"],
+            actions,
+            prio=0,
+        )
+        screen["actions"] = action_map
+        append_log("ActionMap", "installed for %s keys=%s" % (screen.__class__.__name__, ",".join(keys)))
+    except Exception as exc:  # noqa: BLE001
+        log_exception("ActionMap install:%s" % screen.__class__.__name__, exc)
 
 
 def _clean_skin_xml(xml: str) -> str:
@@ -141,7 +215,8 @@ def _ensure_components(screen: Any, xml: str) -> None:
         import xml.etree.ElementTree as ET
 
         root = ET.fromstring(xml)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log_exception("_ensure_components XML parse", exc)
         return
 
     for widget in root.findall("widget"):
@@ -151,8 +226,8 @@ def _ensure_components(screen: Any, xml: str) -> None:
         try:
             if name in screen:
                 continue
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log_exception("_ensure_components check name=%r" % name, exc)
 
         component = None
         if name == "list":
@@ -160,27 +235,26 @@ def _ensure_components(screen: Any, xml: str) -> None:
                 from Components.MenuList import MenuList
 
                 component = MenuList([])
-            except Exception:  # noqa: BLE001
-                component = None
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MenuList import/create name=%r" % name, exc)
         elif name == "cover":
             try:
                 from Components.Pixmap import Pixmap
 
                 component = Pixmap()
-            except Exception:  # noqa: BLE001
-                component = None
+            except Exception as exc:  # noqa: BLE001
+                log_exception("Pixmap import/create name=%r" % name, exc)
         if component is None:
             try:
                 from Components.Label import Label
 
                 component = Label("")
-            except Exception:  # noqa: BLE001
-                component = None
+            except Exception as exc:  # noqa: BLE001
+                log_exception("Label import/create name=%r" % name, exc)
         if component is not None:
             _try(screen.__setitem__, name, component)
-
-    def refresh(self) -> None:  # pragma: no cover - يُعاد تعريفه
-        pass
+        else:
+            append_log("_ensure_components", "no component created for name=%r" % name)
 
 
 __all__ = ["SafeScreen", "ENIGMA2_AVAILABLE"]

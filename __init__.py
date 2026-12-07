@@ -12,7 +12,7 @@ MultiPortalPlayer — إضافة Enigma2 متعددة المصادر (مرحلة
 """
 from __future__ import annotations
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 try:
     from .models import (  # noqa: F401

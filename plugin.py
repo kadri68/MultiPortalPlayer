@@ -15,10 +15,12 @@ from typing import Any, List
 
 try:
     from .developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info
+    from .ui.crash_logger import append_log, log_exception, show_error_message
 except ImportError:  # pragma: no cover
     from developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info  # type: ignore
+    from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"
@@ -89,22 +91,46 @@ def Plugins(**kwargs: Any) -> List[PluginDescriptor]:  # noqa: N802 (واجهة 
 
 
 def main(session: Any = None, **kwargs: Any) -> Any:
-    """فتح الشاشة الرئيسية. آمن بلا `enigma`."""
+    """
+    فتح الشاشة الرئيسية. آمن بلا `enigma`، **مع CrashLogger فوري**.
+
+    أي استثناء في import/session.open/إنشاء الشاشة يُكتب كاملاً traceback إلى
+    `/tmp/MultiPortalPlayer_error.log` ويظهر `Screens.MessageBox` إن توفّر،
+    ولا يُبتلع بصمت.
+    """
+    append_log(
+        "main called",
+        "session=%s ENIGMA2_AVAILABLE=%s kwargs=%r version=%s" % (
+            type(session).__name__ if session is not None else None,
+            ENIGMA2_AVAILABLE,
+            kwargs,
+            __version__,
+        ),
+    )
+
     try:
-        from .ui.portals_screen import PortalScreen  # type: ignore
-    except ImportError:  # pragma: no cover
         try:
+            from .ui.portals_screen import PortalScreen  # type: ignore
+        except ImportError:  # pragma: no cover
             from ui.portals_screen import PortalScreen  # type: ignore
-        except Exception:  # noqa: BLE001
-            return None
+    except Exception as exc:  # noqa: BLE001
+        trace = log_exception("main import PortalScreen", exc)
+        show_error_message(session, "main import PortalScreen", trace)
+        return None
+
     try:
-        if ENIGMA2_AVAILABLE and session is not None and hasattr(session, "open"):
+        if session is not None and hasattr(session, "open"):
+            append_log("main session.open", "opening PortalScreen")
             session.open(PortalScreen)
+            append_log("main session.open", "session.open returned")
             return None
         # بلا Enigma2: أنشئ الشاشة بأمان وأعدها
+        append_log("main headless", "constructing PortalScreen without session.open")
         screen = PortalScreen(session=session)
         return screen
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        trace = log_exception("main session.open PortalScreen", exc)
+        show_error_message(session, "main session.open PortalScreen", trace)
         return None
 
 
@@ -114,20 +140,24 @@ def open_main(session: Any = None) -> Any:
 
 
 def open_about(session: Any = None) -> Any:
-    """فتح شاشة معلومات المطور."""
+    """فتح شاشة معلومات المطور، مع تسجيل أي استثناء."""
     try:
-        from .ui.about_screen import AboutScreen  # type: ignore
-    except ImportError:
         try:
+            from .ui.about_screen import AboutScreen  # type: ignore
+        except ImportError:
             from ui.about_screen import AboutScreen  # type: ignore
-        except Exception:
-            return developer_info()
+    except Exception as exc:  # noqa: BLE001
+        trace = log_exception("open_about import", exc)
+        show_error_message(session, "open_about import", trace)
+        return None
     try:
         if ENIGMA2_AVAILABLE and session is not None and hasattr(session, "open"):
             session.open(AboutScreen); return None
         return AboutScreen(session=session)
-    except Exception:
-        return developer_info()
+    except Exception as exc:  # noqa: BLE001
+        trace = log_exception("open_about session.open", exc)
+        show_error_message(session, "open_about session.open", trace)
+        return None
 
 
 __all__ = ["Plugins", "main", "open_main", "open_about", "PluginDescriptor", "ENIGMA2_AVAILABLE", "__version__", "developer_info", "DEVELOPER_NAME", "DEVELOPER_FULL", "DEVELOPER_EMAIL", "DEVELOPER_PHONE"]

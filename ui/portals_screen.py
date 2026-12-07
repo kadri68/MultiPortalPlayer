@@ -8,17 +8,20 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+import os
 
 try:
     from ..models import Source
     from ..config_loader import load_all_sources, load_sources
-    from ..storage import Storage
+    from ..storage import Storage, get_writable_data_dir
     from .base_screen import SafeScreen
+    from .crash_logger import log_exception
 except ImportError:  # pragma: no cover
     from models import Source  # type: ignore
     from config_loader import load_all_sources, load_sources  # type: ignore
-    from storage import Storage  # type: ignore
+    from storage import Storage, get_writable_data_dir  # type: ignore
     from ui.base_screen import SafeScreen  # type: ignore
+    from ui.crash_logger import log_exception  # type: ignore
 
 SKIN_NAME = "portal_fhd.xml"
 
@@ -33,9 +36,28 @@ class PortalScreen(SafeScreen):
                  storage: Optional[Storage] = None, sources: Optional[List[Source]] = None,
                  **kwargs: Any) -> None:
         super().__init__(session, title="MultiPortalPlayer", **kwargs)
+        if storage is None:
+            try:
+                storage = Storage(get_writable_data_dir())
+            except Exception as exc:  # noqa: BLE001
+                # التخزين فشل، لكن الشاشة تفتح + يُسجّل traceback + MessageBox
+                trace = log_exception("PortalScreen default storage", exc)
+                try:
+                    from .crash_logger import show_error_message
+                    show_error_message(session, "PortalScreen default storage", trace)
+                except Exception as msg_exc:  # noqa: BLE001
+                    log_exception("PortalScreen storage MessageBox", msg_exc)
         self.storage = storage
+        if sources_dir is None:
+            try:
+                sources_dir = os.path.join(get_writable_data_dir(), "sources")
+                os.makedirs(sources_dir, exist_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("PortalScreen sources_dir", exc)
         self.sources_dir = sources_dir
         self.sources: List[Source] = list(sources or [])
+        if not self.sources and sources_dir:
+            self.load_sources()
         self.set_title("MultiPortalPlayer")
         self.refresh()
 

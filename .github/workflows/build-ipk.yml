@@ -45,7 +45,7 @@ jobs:
       - name: Determine version
         id: ver
         run: |
-          V="1.0.2"
+          V="1.0.3"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
