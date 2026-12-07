@@ -6,7 +6,7 @@
 #   <name>_<version>_<arch>.ipk  →  /usr/lib/enigma2/python/Plugins/Extensions/<PACKAGE_NAME>
 #
 # قابل للتخصيص عبر متغيرات البيئة:
-#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (1.0.0)  ARCH (all)
+#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (1.0.2)  ARCH (armv7ahf-neon)
 #   MAINTAINER  DESCRIPTION  DEPENDS
 #   SRC_DIR   (src — أو جذر المشروع إن لم يكن موجوداً)
 #   CONTROL_DIR (CONTROL)
@@ -19,8 +19,8 @@ set -eu
 
 # --- إعدادات -------------------------------------------------------------
 PACKAGE_NAME="${PACKAGE_NAME:-MultiPortalPlayer}"
-VERSION="${VERSION:-1.0.0}"
-ARCH="${ARCH:-all}"
+VERSION="${VERSION:-1.0.2}"
+ARCH="${ARCH:-armv7ahf-neon}"   # VU+ Zero 4K / OpenATV; ARCH=all لحزمة Python محمولة
 MAINTAINER="${MAINTAINER:-الأستاذ محمد قادري <kadri68@gmail.com>}"
 DESCRIPTION="${DESCRIPTION:-MultiPortalPlayer — Enigma2 multi-source IPTV plugin (Stalker/Xtream/M3U, favorites, resume, SubDL subtitles, advanced search, FHD UI)}"
 DEPENDS="${DEPENDS:-python3}"
@@ -85,8 +85,8 @@ done
 for f in models.py config_loader.py m3u_parser.py storage.py search.py developer.py m3u_auto.py; do
     if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" "$DEST/$f"; fi
 done
-# أيقونة اختيارية
-for f in icon.png; do
+# أيقونة الإضافة (`PluginDescriptor(icon="plugin.png")`) + أيقونة قديمة اختيارية
+for f in plugin.png icon.png; do
     if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" "$DEST/$f"; fi
     if [ -f "$SRC_DIR/ui/$f" ]; then cp "$SRC_DIR/ui/$f" "$DEST/$f"; fi
 done

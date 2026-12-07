@@ -2,10 +2,10 @@
 
 إضافة **Enigma2** متعددة المصادر مكتوبة بـ **Python**، مستوحاة من قدرات **MultiStalker Pro** ومطوّرة لتكون أكثر مرونة وقابلية للتوسع، **قابلة للنشر والتطوير المستمر على GitHub**. واجهات **FHD**، خيوط منفصلة للشبكة، معمارية نظيفة.
 
-- **الإصدار:** `1.0.0`
-- **اللغة:** Python 3.8+ (مُختبر على 3.14؛ متوافق مع صور Enigma2 الحديثة Python 3)
-- **الاختبارات:** `python3 -m unittest discover -s tests` → **234 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
-- **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: all`)
+- **الإصدار:** `1.0.2`
+- **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ لم يُختبر على جهاز حقيقي بعد)
+- **الاختبارات:** `python3 -m unittest discover -s tests` → **240 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
+- **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: armv7ahf-neon` لـ VU+ Zero 4K؛ `ARCH=all` محمول)
 
 ---
 
@@ -35,7 +35,7 @@
 - **واجهات FHD 1920x1080** (`ui/` + `skin_fhd/*.xml`): شاشة البوابات/المصادر، شاشة القنوات/الأفلام/المسلسلات (+استئناف)، شاشة الترجمة؛ تعمل آمن بلا `enigma`.
 - **طلبات الشبكة في خيوط منفصلة** (`run_async`/`ThreadPoolExecutor` + callbacks) حتى لا تتجمد الواجهة.
 - **تمرير الروابط + الترويسات + الترجمة** لمشغلات Enigma2 (`player/stream_url.py`): `eServiceReference`, **exteplayer3/ServiceApp `5002`**, **gstplayer `5001`**, **النظام `4097`**, `User-Agent`/`Referer`, `play`.
-- **`plugin.py`**: `Plugins()` + `PluginDescriptor` قياسي (`PLUGIN_TYPE_EXTENSION/PLUGIN`).
+- **`plugin.py`**: `Plugins()` + `PluginDescriptor` قياسي OpenATV (`WHERE_EXTENSIONSMENU` + `WHERE_PLUGINMENU`, `icon="plugin.png"`) مع توافق `PLUGIN_TYPE_*` للنسخ الأقدم. **`plugin.png`.**
 - **`.gitignore` + `README.md` + `CONTROL/control` + `build_ipk.sh`** لبناء **`.ipk`**.
 - **وحدات نظيفة** (`models`, `config_loader`, `m3u_parser`, `storage`, `search`, `providers/*`, `player/*`, `ui/*`) قابلة للتوسع دون كسر السابق.
 
@@ -47,6 +47,7 @@
 MultiPortalPlayer/
 ├── __init__.py
 ├── plugin.py                 # نقطة دخول Enigma2 (Plugins/PluginDescriptor)
+├── plugin.png                # أيقونة الإضافة في قائمة Plugins / Extensions
 ├── models.py                 # Source/SourceType/Favorite/ResumePoint
 ├── config_loader.py          # JSON/TXT → Source
 ├── m3u_parser.py             # M3U/M3U8 + HLS
@@ -56,7 +57,7 @@ MultiPortalPlayer/
 ├── player/                   # stream_url + resume + subtitles (SubDL)
 ├── ui/                       # واجهات FHD آمنة
 ├── skin_fhd/                 # XML واجهات 1920x1080
-├── tests/                    # unittest (234) + MockHTTPServer + fixtures
+├── tests/                    # unittest + MockHTTPServer + fixtures
 ├── examples/                 # نماذج مصادر JSON/TXT/M3U
 ├── tools/                    # إنشاء تقارير DOCX عربية RTL
 ├── CONTROL/control           # بيانات حزمة IPK
@@ -72,19 +73,19 @@ MultiPortalPlayer/
 
 **أ) حزمة `.ipk`:**
 ```sh
-sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.0.0_all.ipk
+sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.0.2_armv7ahf-neon.ipk
 # انسخها للجهاز وثبّت:
-opkg install MultiPortalPlayer_1.0.0_all.ipk
+opkg install MultiPortalPlayer_1.0.2_armv7ahf-neon.ipk
 ```
 تُثبَّت في `/usr/lib/enigma2/python/Plugins/Extensions/MultiPortalPlayer`، ثم أعد تشغيل Enigma2 وافتح الإضافة من قائمة الإضافات. خصّص البناء:
 ```sh
-PACKAGE_NAME=MultiPortalPlayer VERSION=1.0.0 ARCH=all OUTPUT_DIR=dist sh build_ipk.sh
+PACKAGE_NAME=MultiPortalPlayer VERSION=1.0.2 ARCH=armv7ahf-neon OUTPUT_DIR=dist sh build_ipk.sh
 SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```
 
 **ب) يدوياً:** انسخ محتويات الحزمة إلى `/usr/lib/enigma2/python/Plugins/Extensions/MultiPortalPlayer/` على الجهاز وأعد التشغيل.
 
-**البيانات:** `CONTROL/control` (`Package`, `Version`, `Architecture: all`, `Maintainer`, `Depends: python3`, `Description`).
+**البيانات:** `CONTROL/control` (`Package`, `Version`, `Architecture: armv7ahf-neon`, `Maintainer`, `Depends: python3`, `Description`). **VU+ Zero 4K / OpenATV / Python 3.12**؛ `ARCH=all` لحزمة Python محمولة؛ `ARCH=armv7`, `ARCH=arm`, `ARCH=armv7ahf-neon` قابلة للضبط.
 
 ---
 
@@ -93,7 +94,7 @@ SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```sh
 python3 -m unittest discover -s tests -v
 ```
-**234 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`**. لا تُعدّل الملفات الموجودة.
+**240 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`**. لا تُعدّل الملفات الموجودة.
 
 ---
 
@@ -202,7 +203,7 @@ python3 -m pip install -r simulation/requirements-screenshots.txt
 ```sh
 git clone https://github.com/<user>/MultiPortalPlayer.git
 cd MultiPortalPlayer
-python3 -m unittest discover -s tests      # تأكد 234 OK
+python3 -m unittest discover -s tests      # تأكد 240 OK
 # عدّل وحدة واحدة + أضف اختباراً، ثم commit
 git checkout -b feature/my-feature
 git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
@@ -217,24 +218,24 @@ git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
 # 1) ارفع المشروع (إن لم يكن لديك مستودع)
 git init
 git add -A
-git commit -m "MultiPortalPlayer 1.0.0 — stages 1-4"
+git commit -m "MultiPortalPlayer 1.0.2 — stages 1-4"
 git remote add origin https://github.com/<user>/MultiPortalPlayer.git
 git branch -M main
 git push -u origin main
 
 # 2) شغّل الاختبارات وابنِ الحزمة
 python3 -m unittest discover -s tests
-VERSION=1.0.0 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.0.0_all.ipk
+VERSION=1.0.2 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.0.2_armv7ahf-neon.ipk
 
 # 3) أنشئ tag وأصدر
-git tag -a v1.0.0 -m "MultiPortalPlayer 1.0.0"
-git push origin v1.0.0
+git tag -a v1.0.2 -m "MultiPortalPlayer 1.0.2"
+git push origin v1.0.2
 # GitHub CLI (اختياري):
-gh release create v1.0.0 dist/MultiPortalPlayer_1.0.0_all.ipk \
-   --title "MultiPortalPlayer 1.0.0" \
+gh release create v1.0.2 dist/MultiPortalPlayer_1.0.2_armv7ahf-neon.ipk \
+   --title "MultiPortalPlayer 1.0.2" \
    --notes "Stalker/Ministra + Xtream + M3U + JSON/TXT; favorites; resume; SubDL subtitles; advanced search; FHD UI; IPK."
 ```
-أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.0.0 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.0.0`. عدّل `VERSION` عند البناء و`CONTROL/control`.
+أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.0.2 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.0.2`. عدّل `VERSION` عند البناء و`CONTROL/control`.
 
 ---
 

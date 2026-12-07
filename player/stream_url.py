@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -126,13 +127,56 @@ class StreamPlayback:
 # ---------------------------------------------------------------------------
 
 def _serviceapp_available() -> bool:
+    """
+    كشف **ServiceApp** (exteplayer3/gstplayer) بأمان، مع fallback على النظام.
+
+    OpenATV: ServiceApp غالباً `Plugins.Extensions.ServiceApp`. لا نفترض أن وجود
+    `enigma` يعني توفر المشغلين 5002/5001. نتحقق من import ومن مجلد البلاجن.
+    """
     try:
         from enigma import eServiceReference  # noqa: F401
-        import importlib
-        # ServiceApp غالباً plugin؛ لا نفشل إن لم يُستورَد
-        return True
     except Exception:  # noqa: BLE001
         return False
+
+    try:
+        import importlib
+        import sys
+
+        for module_name in (
+            "Plugins.Extensions.ServiceApp",
+            "Plugins.Extensions.ServiceApp.plugin",
+            "Plugins.Extensions.ServiceApp.ServiceApp",
+        ):
+            try:
+                importlib.import_module(module_name)
+                return True
+            except Exception:  # noqa: BLE001
+                pass
+
+        enigma_roots = [p for p in sys.path if p]
+        enigma_roots.append("/usr/lib/enigma2/python")
+        # مشروع MultiPortalPlayer = Plugins/Extensions/MultiPortalPlayer
+        try:
+            extensions_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            if os.path.isdir(os.path.join(extensions_dir, "ServiceApp")):
+                return True
+            enigma_roots.append(os.path.dirname(os.path.dirname(extensions_dir)))  # python root
+        except Exception:  # noqa: BLE001
+            pass
+
+        for root in enigma_roots:
+            try:
+                service_app_dir = os.path.join(root, "Plugins", "Extensions", "ServiceApp")
+                if os.path.isdir(service_app_dir):
+                    return True
+                # root قد يكون .../Plugins/Extensions مباشرة
+                if os.path.isdir(os.path.join(root, "ServiceApp")) and os.path.basename(os.path.normpath(root)) == "Extensions":
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def resolve_player_mode(mode: Union[str, PlayerMode, None] = None) -> PlayerMode:

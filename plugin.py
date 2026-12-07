@@ -18,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover
     from developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info  # type: ignore
 
-__version__ = "1.0.0"
+__version__ = "1.0.2"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"
@@ -34,22 +34,37 @@ except Exception:  # noqa: BLE001
 
     class PluginDescriptor:  # type: ignore
         """بديل مصغّر خارج Enigma2 (للاختبار/البناء)."""
-        PLUGIN_TYPE_EXTENSION = "extension"
-        PLUGIN_TYPE_PLUGIN = "plugin"
-        PLUGIN_TYPE_MENU = "menu"
-        PLUGIN_TYPE_SERVICE = "service"
+        # OpenATV names
+        WHERE_EXTENSIONSMENU = 1
+        WHERE_PLUGINMENU = 3
+        WHERE_MAINMENU = 2
+        # Legacy aliases
+        PLUGIN_TYPE_EXTENSION = 1
+        PLUGIN_TYPE_PLUGIN = 3
+        PLUGIN_TYPE_MENU = 5
+        PLUGIN_TYPE_SERVICE = 8
 
         def __init__(self, **kwargs: Any) -> None:
             self.__dict__.update(kwargs)
 
 
-_PLUGIN_TYPE_EXTENSION = getattr(PluginDescriptor, "PLUGIN_TYPE_EXTENSION", "extension")
-_PLUGIN_TYPE_PLUGIN = getattr(PluginDescriptor, "PLUGIN_TYPE_PLUGIN", "plugin")
+# OpenATV (الإصدارات الحالية): WHERE_EXTENSIONSMENU / WHERE_PLUGINMENU
+# توافق خلفي: PLUGIN_TYPE_EXTENSION / PLUGIN_TYPE_PLUGIN (إن وُجدت في بنية أقدم)
+if hasattr(PluginDescriptor, "WHERE_EXTENSIONSMENU"):
+    _PLUGIN_TYPE_EXTENSION = getattr(PluginDescriptor, "WHERE_EXTENSIONSMENU")
+else:  # pragma: no cover
+    _PLUGIN_TYPE_EXTENSION = getattr(PluginDescriptor, "PLUGIN_TYPE_EXTENSION", 1)
+
+if hasattr(PluginDescriptor, "WHERE_PLUGINMENU"):
+    _PLUGIN_TYPE_PLUGIN = getattr(PluginDescriptor, "WHERE_PLUGINMENU")
+else:  # pragma: no cover
+    _PLUGIN_TYPE_PLUGIN = getattr(PluginDescriptor, "PLUGIN_TYPE_PLUGIN", 3)
 
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-ICON_PATH = os.path.join(_PLUGIN_DIR, "ui", "icon.png")
-if not os.path.exists(ICON_PATH):
-    ICON_PATH = os.path.join(_PLUGIN_DIR, "icon.png")
+
+# أيقونة الإضافة (OpenATV `PluginDescriptor.icon` = اسم ملف داخل مجلد الإضافة)
+ICON_NAME = "plugin.png"
+ICON_PATH = os.path.join(_PLUGIN_DIR, ICON_NAME)
 
 
 def _skin_path(name: str) -> str:
@@ -67,7 +82,7 @@ def Plugins(**kwargs: Any) -> List[PluginDescriptor]:  # noqa: N802 (واجهة 
             name=DISPLAY_NAME,
             description="MultiPortalPlayer — Stalker/Ministra + Xtream + M3U، مفضلة، استئناف، ترجمة (SubDL)، بحث متقدم",
             where=[_PLUGIN_TYPE_EXTENSION, _PLUGIN_TYPE_PLUGIN],
-            icon=ICON_PATH if os.path.exists(ICON_PATH) else None,
+            icon=ICON_NAME,   # OpenATV: `plugin.png` داخل مجلد الإضافة
             fnc=main,
         )
     ]
