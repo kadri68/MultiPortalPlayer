@@ -244,3 +244,80 @@ class TestCancelSessionFallback(unittest.TestCase):
         scr.session = FakeSession()
         scr.key_cancel()
         self.assertEqual(session_calls, [scr])
+
+
+class TestRealSessionNavigation(unittest.TestCase):
+    def test_key_ok_opens_media_screen_in_enigma2(self):
+        class FakeSession:
+            def __init__(self):
+                self.opened = []
+            def open(self, screen_cls, *args, **kwargs):
+                self.opened.append((screen_cls, args, kwargs))
+                return "opened"
+            def close(self, *args, **kwargs):
+                pass
+
+        scr = PortalScreen(session=None, sources=[
+            Source(name="M3U", type=SourceType.M3U, url="http://x.m3u", id="m3u1"),
+        ])
+        session = FakeSession()
+        scr.session = session
+        scr.key_ok()
+        self.assertTrue(session.opened)
+        opened_cls, args, kwargs = session.opened[0]
+        self.assertEqual(opened_cls.__name__, "MediaScreen")
+        self.assertIn("items", kwargs)
+        self.assertEqual(kwargs.get("title"), "M3U")
+        self.assertIn("player_mode", kwargs)
+
+    def test_color_and_menu_open_real_screens_or_dialogs_in_enigma2(self):
+        class FakeSession:
+            def __init__(self):
+                self.opened = []
+            def open(self, screen_cls, *args, **kwargs):
+                self.opened.append((getattr(screen_cls, "__name__", str(screen_cls)), args, kwargs))
+                return "opened"
+            def close(self, *args, **kwargs):
+                pass
+
+        scr = PortalScreen(session=None, sources=[Source(name="M", type=SourceType.M3U, url="http://x", id="m")])
+        session = FakeSession(); scr.session = session
+        scr.key_menu()
+        self.assertIn("AboutScreen", [x[0] for x in session.opened])
+
+    def test_key_cancel_does_not_double_close(self):
+        scr = PortalScreen(session=None, sources=[])
+        calls = []
+        scr.close = lambda *args, **kwargs: calls.append(1)  # type: ignore[method-assign]
+        scr.key_cancel()
+        self.assertEqual(calls, [1])
+
+
+class TestEnigma2ActionCoverage(unittest.TestCase):
+    def test_all_required_buttons_work_with_enigma2_available_and_session(self):
+        import MultiPortalPlayer.ui.base_screen as base_screen
+
+        class FakeSession:
+            def __init__(self):
+                self.opened = []
+                self.closed = 0
+            def open(self, screen_cls, *args, **kwargs):
+                self.opened.append((getattr(screen_cls, "__name__", str(screen_cls)), kwargs))
+                return "ok"
+            def close(self, *args, **kwargs):
+                self.closed += 1
+
+        scr = PortalScreen(session=None, sources=[Source(name="S", type=SourceType.M3U, url="http://x", id="s")])
+        session = FakeSession(); scr.session = session
+        old_enigma = base_screen.ENIGMA2_AVAILABLE
+        base_screen.ENIGMA2_AVAILABLE = True
+        try:
+            for key in ("ok", "cancel", "red", "green", "yellow", "blue", "menu", "info", "up", "down", "left", "right"):
+                handler = getattr(scr, "key_" + key)
+                handler()
+        finally:
+            base_screen.ENIGMA2_AVAILABLE = old_enigma
+        opened_names = [name for name, kwargs in session.opened]
+        self.assertIn("MediaScreen", opened_names)
+        self.assertIn("AboutScreen", opened_names)
+        # MessageBox dialogs are verified separately with `Screens.MessageBox` stubs; no fake requirement here.

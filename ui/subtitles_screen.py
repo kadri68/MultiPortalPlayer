@@ -154,6 +154,32 @@ class SubtitlesScreen(SafeScreen):
             return getattr(self, "model", {})
 
     # --- ActionMap ----------------------------------------------------
+    def _session_can_open(self) -> bool:
+        return getattr(self, "session", None) is not None and callable(getattr(self.session, "open", None))
+
+    def _session_open(self, screen_cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if not self._session_can_open():
+            return None
+        try:
+            return self.session.open(screen_cls, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.session.open", exc, show_message=True, session=self.session)
+            return None
+
+    def _show_message(self, text: str, msg_type: Optional[int] = None) -> None:
+        if not self._session_can_open():
+            return
+        try:
+            from Screens.MessageBox import MessageBox
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.MessageBox import", exc)
+            return
+        try:
+            session = self.session
+            session.open(MessageBox, text[:1800], getattr(MessageBox, "TYPE_INFO", 1) if msg_type is None else msg_type)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.MessageBox open", exc)
+
     def key_ok(self) -> Any:
         try:
             if self.tracks:
@@ -175,20 +201,29 @@ class SubtitlesScreen(SafeScreen):
 
     def key_green(self) -> Any:
         try:
-            return self.refresh()   # `subdl_search` hook؛ no silent no-op
+            if self._session_can_open():
+                self._show_message("GREEN: بحث SubDL\nأدخل العنوان من واجهة البحث؛ لا عملية شبكة على خيط الواجهة")
+                return None
+            return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("SubtitlesScreen.key_green", exc, show_message=True, session=getattr(self, "session", None))
             return None
 
     def key_yellow(self) -> Any:
         try:
-            return self.refresh()   # `embedded` / `external` hook
+            if self._session_can_open():
+                self._show_message("YELLOW: ترجمة مدمجة / خارجية")
+                return None
+            return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("SubtitlesScreen.key_yellow", exc, show_message=True, session=getattr(self, "session", None))
             return None
 
     def key_blue(self) -> Any:
         try:
+            if self._session_can_open():
+                self._show_message("BLUE\nاللون/الموضع +/-؛ BLUE لتغيير الموضع")
+                return None
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("SubtitlesScreen.key_blue", exc, show_message=True, session=getattr(self, "session", None))
@@ -196,6 +231,12 @@ class SubtitlesScreen(SafeScreen):
 
     def key_menu(self) -> Any:
         try:
+            if self._session_can_open():
+                try:
+                    from .about_screen import AboutScreen
+                except ImportError:
+                    from ui.about_screen import AboutScreen  # type: ignore
+                return self._session_open(AboutScreen)
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("SubtitlesScreen.key_menu", exc, show_message=True, session=getattr(self, "session", None))
@@ -203,10 +244,14 @@ class SubtitlesScreen(SafeScreen):
 
     def key_info(self) -> Any:
         try:
+            if self._session_can_open():
+                m = self.build_model()
+                self._show_message("الترجمة\nالمسارات=%s\nاللغة=%s\nالتأخير=%sms" % (
+                    m["track_count"], m["settings"].get("language"), m["settings"].get("delay_ms")))
+                return None
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("SubtitlesScreen.key_info", exc, show_message=True, session=getattr(self, "session", None))
             return None
-
 
 __all__ = ["SubtitlesScreen"]

@@ -136,9 +136,28 @@ class PortalScreen(SafeScreen):
     # --- ActionMap handlers ------------------------------------------
     def key_ok(self) -> Any:
         try:
-            self.refresh()
             source = self.current_source()
             append_log = None
+            if _session_can_open(getattr(self, "session", None)):
+                if source is None:
+                    _show_message(self.session, "MultiPortalPlayer", "No sources")
+                    return None
+                try:
+                    from .media_screen import MediaScreen  # type: ignore
+                except ImportError:
+                    from ui.media_screen import MediaScreen  # type: ignore
+                items = _source_media_items(source)
+                title = getattr(source, "name", "MultiPortalPlayer") or "MultiPortalPlayer"
+                result = _open_session(
+                    self.session,
+                    MediaScreen,
+                    items=items,
+                    title=title,
+                    player_mode="auto",
+                )
+                self.refresh()
+                return result
+            self.refresh()
             return source
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_ok", exc, show_message=True, session=getattr(self, "session", None))
@@ -147,16 +166,33 @@ class PortalScreen(SafeScreen):
     def key_red(self) -> Any:
         try:
             source = self.current_source()
+            result = None
             if source is not None:
-                return self.toggle_portal_favorite(source)
-            self.refresh()
+                result = self.toggle_portal_favorite(source)
+                if _session_can_open(getattr(self, "session", None)):
+                    _show_message(
+                        self.session,
+                        "RED المفضلة",
+                        "%s\n%s" % (source.name, "أُضيفت/أُزيلت المفضلة" if result else "لم يتم تغيير المفضلة"),
+                    )
+            else:
+                if _session_can_open(getattr(self, "session", None)):
+                    _show_message(self.session, "RED المفضلة", "No sources")
+                self.refresh()
+            return result
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_red", exc, show_message=True, session=getattr(self, "session", None))
-        return False
+            return False
 
     def key_green(self) -> Any:
         try:
-            append_log = None
+            if _session_can_open(getattr(self, "session", None)):
+                _show_message(
+                    self.session,
+                    "GREEN بحث",
+                    "البحث المتقدم\nداخل المصدر / عبر المصادر\nلا عملية شبكة على خيط الواجهة.",
+                )
+                return None
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_green", exc, show_message=True, session=getattr(self, "session", None))
@@ -164,6 +200,13 @@ class PortalScreen(SafeScreen):
 
     def key_yellow(self) -> Any:
         try:
+            if _session_can_open(getattr(self, "session", None)):
+                _show_message(
+                    self.session,
+                    "YELLOW إضافة مصدر",
+                    "أضف المصادر إلى %s\nStalker / Xtream / M3U / JSON / TXT" % (getattr(self, "sources_dir", "") or "sources"),
+                )
+                return None
             return self.refresh()   # `add_source` hook؛ handler فعلي وآمن، لا no-op صامت
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_yellow", exc, show_message=True, session=getattr(self, "session", None))
@@ -171,6 +214,9 @@ class PortalScreen(SafeScreen):
 
     def key_blue(self) -> Any:
         try:
+            if _session_can_open(getattr(self, "session", None)):
+                _show_message(self.session, "BLUE", "المصدر العربي المدمج + المصادر المحفوظة.")
+                return None
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_blue", exc, show_message=True, session=getattr(self, "session", None))
@@ -178,7 +224,14 @@ class PortalScreen(SafeScreen):
 
     def key_menu(self) -> Any:
         try:
-            return self.refresh()   # `settings` hook
+            if _session_can_open(getattr(self, "session", None)):
+                try:
+                    from .about_screen import AboutScreen  # type: ignore
+                except ImportError:
+                    from ui.about_screen import AboutScreen  # type: ignore
+                result = _open_session(self.session, AboutScreen)
+                return result
+            return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.key_menu", exc, show_message=True, session=getattr(self, "session", None))
             return None
@@ -224,6 +277,74 @@ class PortalScreen(SafeScreen):
             log_exception("PortalScreen._show_info MessageBox import", exc)
             return
         session.open(MessageBox, text[:1800], getattr(MessageBox, "TYPE_INFO", 1))
+
+
+
+
+def _session_can_open(session: Any) -> bool:
+    return session is not None and callable(getattr(session, "open", None))
+
+
+def _open_session(session: Any, screen_cls: Any, *args: Any, **kwargs: Any) -> Any:
+    """فتح شاشة Enigma2 آمناً + CrashLogger؛ headless يعيد النموذج للاختبار."""
+    if not _session_can_open(session):
+        return None
+    try:
+        append_log = None  # لا يلمس; logging يتم في callers
+        return session.open(screen_cls, *args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        log_exception("_open_session:%s" % getattr(screen_cls, "__name__", screen_cls), exc,
+                      show_message=True, session=session)
+        return None
+
+
+def _source_type_name(source: Source) -> str:
+    value = getattr(getattr(source, "type", None), "value", None)
+    return str(value or getattr(source, "type", "") or "").lower()
+
+
+def _source_media_items(source: Source) -> List[Any]:
+    """تحميل عناصر المصدر إن وُجدت، بسلوك آمن + logging، من دون فشل شاشة MediaScreen."""
+    try:
+        stype = _source_type_name(source)
+        if stype == "m3u":
+            try:
+                from ..m3u_auto import M3UAutoUpdater  # type: ignore
+            except ImportError:
+                from m3u_auto import M3UAutoUpdater  # type: ignore
+            url = getattr(source, "url", "") or getattr(source, "m3u_url", "") or ""
+            source_id = getattr(source, "id", None)
+            source_name = getattr(source, "name", None)
+            if not url:
+                return []
+            cache_path = None
+            extra = getattr(source, "extra", None) or {}
+            if isinstance(extra, dict):
+                cache_path = extra.get("cache_path")
+            updater = M3UAutoUpdater(source_url=url, cache_path=cache_path)
+            items = updater.items()
+            for item in items:
+                item.source_id = source_id
+                item.source_name = source_name
+            return list(items)
+    except Exception as exc:  # noqa: BLE001
+        log_exception("_source_media_items", exc)
+    return []
+
+
+def _show_message(session: Any, title: str, text: str, msg_type: Optional[int] = None) -> None:
+    if not _session_can_open(session):
+        return
+    try:
+        from Screens.MessageBox import MessageBox
+    except Exception as exc:  # noqa: BLE001
+        log_exception("MessageBox import", exc)
+        return
+    try:
+        session.open(MessageBox, ("%s\n%s" % (title, text))[:1800],
+                     getattr(MessageBox, "TYPE_INFO", 1) if msg_type is None else msg_type)
+    except Exception as exc:  # noqa: BLE001
+        log_exception("MessageBox open", exc, show_message=False)
 
 
 def _merge_builtin_sources(sources: List[Source]) -> List[Source]:

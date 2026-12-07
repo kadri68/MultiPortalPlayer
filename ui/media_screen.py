@@ -121,6 +121,128 @@ class MediaScreen(SafeScreen):
     # ------------------------------------------------------------------
     # التشغيل
     # ------------------------------------------------------------------
+    def _session_can_open(self) -> bool:
+        return getattr(self, "session", None) is not None and callable(getattr(self.session, "open", None))
+
+    def _session_open(self, screen_cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if not self._session_can_open():
+            return None
+        try:
+            return self.session.open(screen_cls, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                from .crash_logger import log_exception
+            except ImportError:
+                from crash_logger import log_exception  # type: ignore
+            log_exception("MediaScreen.session.open", exc, show_message=True, session=self.session)
+            return None
+
+    def key_ok(self) -> Any:
+        """OK يشغّل العنصر؛ خارج Enigma2 يُعاد `StreamPlayback`."""
+        try:
+            current = self.current_item()
+            if current is None:
+                self.refresh()
+                return None
+            pb = self.playback_for(current, restart=False)
+            if self._session_can_open():
+                try:
+                    from enigma import eServiceReference
+                except Exception as exc:  # noqa: BLE001
+                    from .crash_logger import log_exception
+                    log_exception("MediaScreen eServiceReference import", exc)
+                    return pb
+                ref = eServiceReference(pb.service_reference)
+                session = self.session
+                nav = getattr(session, "nav", None)
+                if nav is not None and callable(getattr(nav, "playService", None)):
+                    nav.playService(ref)
+                    return True
+                return pb
+            return pb
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_ok", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def current_item(self) -> Optional[MediaItem]:
+        try:
+            visible = self.visible_items()
+            if not visible:
+                return None
+            index = 0
+            if "list" in self:
+                get_index = getattr(self["list"], "getCurrentIndex", None)
+                if callable(get_index):
+                    index = int(get_index())
+            if 0 <= index < len(visible):
+                return visible[index]
+            return visible[0]
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.current_item", exc)
+            return None
+
+    def key_red(self) -> Any:
+        try:
+            return self.playback_for(self.current_item(), restart=False) if self.current_item() else self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_red", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_green(self) -> Any:
+        try:
+            return self.playback_for(self.current_item(), restart=True) if self.current_item() else self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_green", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_yellow(self) -> Any:
+        try:
+            return self.playback_for(self.current_item(), restart=True) if self.current_item() else self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_yellow", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_blue(self) -> Any:
+        try:
+            if self._session_can_open():
+                try:
+                    from .subtitles_screen import SubtitlesScreen
+                except ImportError:
+                    from ui.subtitles_screen import SubtitlesScreen  # type: ignore
+                return self._session_open(SubtitlesScreen)
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_blue", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_menu(self) -> Any:
+        try:
+            if self._session_can_open():
+                try:
+                    from .about_screen import AboutScreen
+                except ImportError:
+                    from ui.about_screen import AboutScreen  # type: ignore
+                return self._session_open(AboutScreen)
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_menu", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_info(self) -> Any:
+        try:
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            from .crash_logger import log_exception
+            log_exception("MediaScreen.key_info", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
     def playback_for(self, item: MediaItem, *, restart: bool = False, provider: Any = None):
         """بناء `StreamPlayback`؛ مع `restart` يُبدأ من البداية، وإلا يُستأنف."""
         pb = resolve_player_url(item, provider=provider, mode=self.player_mode)
