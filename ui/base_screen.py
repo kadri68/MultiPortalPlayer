@@ -116,15 +116,22 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         if ENIGMA2_AVAILABLE:
             try:
                 lst = self["list"]  # type: ignore[index]
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log_exception("set_items list component", exc)
                 lst = None
             if lst is not None:
-                if hasattr(lst, "setList"):
-                    _try(lst.setList, rendered)
+                set_list = getattr(lst, "setList", None)
+                instance = getattr(lst, "instance", None)
+                instance_set_list = getattr(instance, "setList", None) if instance is not None else None
+                if callable(set_list):
+                    _try(set_list, rendered)          # MenuList.setList(...)
+                elif callable(instance_set_list):
+                    _try(instance_set_list, rendered) # instance.setList(...) إن وُجد
                 else:  # توافق مباشر خارج MenuList
                     _try(setattr, lst, "list", rendered)
-                    _try(lst.invalidate)
-                _try(lst.invalidate)
+                    invalidate = getattr(lst, "invalidate", None)
+                    if callable(invalidate):          # `MenuList` لا يملك invalidate؛ لا استدعاء غير آمن
+                        _try(invalidate)
 
     # ------------------------------------------------------------------
     def key_ok(self) -> Any:

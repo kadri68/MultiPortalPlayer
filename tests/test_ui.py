@@ -135,3 +135,43 @@ class TestSubtitlesScreen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMenuListWithoutInvalidate(unittest.TestCase):
+    def test_set_items_menu_list_without_invalidate(self):
+        """OpenATV MenuList has setList but no invalidate; never evaluate lst.invalidate."""
+        try:
+            from MultiPortalPlayer.ui import base_screen
+            from MultiPortalPlayer.ui.base_screen import SafeScreen
+        except ImportError:  # pragma: no cover
+            from ui import base_screen  # type: ignore
+            from ui.base_screen import SafeScreen  # type: ignore
+
+        class MenuListNoInvalidate:
+            def __init__(self):
+                self.list = []
+                self.received = None
+
+            def setList(self, items):
+                self.received = list(items)
+                self.list = list(items)
+
+        class FakeScreen(dict):
+            pass
+
+        menu_list = MenuListNoInvalidate()
+        screen = FakeScreen(list=menu_list)
+        screen.items = []  # type: ignore[attr-defined]
+
+        old = base_screen.ENIGMA2_AVAILABLE
+        base_screen.ENIGMA2_AVAILABLE = True
+        try:
+            SafeScreen.set_items(screen, [{"name": "قناة", "type": "Live", "url": "http://x"}, "plain"])
+        finally:
+            base_screen.ENIGMA2_AVAILABLE = old
+
+        self.assertIsNotNone(menu_list.received)
+        self.assertEqual(len(menu_list.received), 2)
+        self.assertIn("قناة", menu_list.received[0])
+        self.assertEqual(menu_list.received[1], "plain")
+        self.assertFalse(hasattr(menu_list, "invalidate"))

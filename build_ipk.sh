@@ -6,7 +6,7 @@
 #   <name>_<version>_<arch>.ipk  →  /usr/lib/enigma2/python/Plugins/Extensions/<PACKAGE_NAME>
 #
 # قابل للتخصيص عبر متغيرات البيئة:
-#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (1.0.3)  ARCH (armv7ahf-neon)
+#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (1.0.4)  ARCH (armv7ahf-neon)
 #   MAINTAINER  DESCRIPTION  DEPENDS
 #   SRC_DIR   (src — أو جذر المشروع إن لم يكن موجوداً)
 #   CONTROL_DIR (CONTROL)
@@ -19,7 +19,7 @@ set -eu
 
 # --- إعدادات -------------------------------------------------------------
 PACKAGE_NAME="${PACKAGE_NAME:-MultiPortalPlayer}"
-VERSION="${VERSION:-1.0.3}"
+VERSION="${VERSION:-1.0.4}"
 ARCH="${ARCH:-armv7ahf-neon}"   # VU+ Zero 4K / OpenATV; ARCH=all لحزمة Python محمولة
 MAINTAINER="${MAINTAINER:-الأستاذ محمد قادري <kadri68@gmail.com>}"
 DESCRIPTION="${DESCRIPTION:-MultiPortalPlayer — Enigma2 multi-source IPTV plugin (Stalker/Xtream/M3U, favorites, resume, SubDL subtitles, advanced search, FHD UI)}"

@@ -2,7 +2,7 @@
 
 إضافة **Enigma2** متعددة المصادر مكتوبة بـ **Python**، مستوحاة من قدرات **MultiStalker Pro** ومطوّرة لتكون أكثر مرونة وقابلية للتوسع، **قابلة للنشر والتطوير المستمر على GitHub**. واجهات **FHD**، خيوط منفصلة للشبكة، معمارية نظيفة.
 
-- **الإصدار:** `1.0.3`
+- **الإصدار:** `1.0.4`
 - **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ لم يُختبر على جهاز حقيقي بعد)
 - **الاختبارات:** `python3 -m unittest discover -s tests` → **240 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
 - **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: armv7ahf-neon` لـ VU+ Zero 4K؛ `ARCH=all` محمول)
@@ -73,13 +73,13 @@ MultiPortalPlayer/
 
 **أ) حزمة `.ipk`:**
 ```sh
-sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.0.3_armv7ahf-neon.ipk
+sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.0.4_armv7ahf-neon.ipk
 # انسخها للجهاز وثبّت:
-opkg install MultiPortalPlayer_1.0.3_armv7ahf-neon.ipk
+opkg install MultiPortalPlayer_1.0.4_armv7ahf-neon.ipk
 ```
 تُثبَّت في `/usr/lib/enigma2/python/Plugins/Extensions/MultiPortalPlayer`، ثم أعد تشغيل Enigma2 وافتح الإضافة من قائمة الإضافات. خصّص البناء:
 ```sh
-PACKAGE_NAME=MultiPortalPlayer VERSION=1.0.3 ARCH=armv7ahf-neon OUTPUT_DIR=dist sh build_ipk.sh
+PACKAGE_NAME=MultiPortalPlayer VERSION=1.0.4 ARCH=armv7ahf-neon OUTPUT_DIR=dist sh build_ipk.sh
 SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```
 
@@ -218,24 +218,24 @@ git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
 # 1) ارفع المشروع (إن لم يكن لديك مستودع)
 git init
 git add -A
-git commit -m "MultiPortalPlayer 1.0.3 — stages 1-4"
+git commit -m "MultiPortalPlayer 1.0.4 — stages 1-4"
 git remote add origin https://github.com/<user>/MultiPortalPlayer.git
 git branch -M main
 git push -u origin main
 
 # 2) شغّل الاختبارات وابنِ الحزمة
 python3 -m unittest discover -s tests
-VERSION=1.0.3 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.0.3_armv7ahf-neon.ipk
+VERSION=1.0.4 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.0.4_armv7ahf-neon.ipk
 
 # 3) أنشئ tag وأصدر
-git tag -a v1.0.3 -m "MultiPortalPlayer 1.0.3"
-git push origin v1.0.3
+git tag -a v1.0.4 -m "MultiPortalPlayer 1.0.4"
+git push origin v1.0.4
 # GitHub CLI (اختياري):
-gh release create v1.0.3 dist/MultiPortalPlayer_1.0.3_armv7ahf-neon.ipk \
-   --title "MultiPortalPlayer 1.0.3" \
+gh release create v1.0.4 dist/MultiPortalPlayer_1.0.4_armv7ahf-neon.ipk \
+   --title "MultiPortalPlayer 1.0.4" \
    --notes "Stalker/Ministra + Xtream + M3U + JSON/TXT; favorites; resume; SubDL subtitles; advanced search; FHD UI; IPK."
 ```
-أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.0.3 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.0.3`. عدّل `VERSION` عند البناء و`CONTROL/control`.
+أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.0.4 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.0.4`. عدّل `VERSION` عند البناء و`CONTROL/control`.
 
 ---
 
