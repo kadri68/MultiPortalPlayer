@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     from developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info  # type: ignore
     from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"

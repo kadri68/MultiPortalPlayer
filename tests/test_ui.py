@@ -231,19 +231,18 @@ class TestPortalActionMapAndReliability(unittest.TestCase):
 
 
 class TestCancelSessionFallback(unittest.TestCase):
-    def test_key_cancel_session_close_fallback_when_self_close_fails(self):
+    def test_key_cancel_logs_error_without_session_double_close(self):
         scr = PortalScreen(session=None)
         def bad_close(*args, **kwargs):
             raise RuntimeError("self.close failed")
         scr.close = bad_close  # type: ignore[method-assign]
         session_calls = []
-        scr.session = types.SimpleNamespace(close=lambda screen=None: session_calls.append(screen)) if False else None
         class FakeSession:
             def close(self, screen=None):
                 session_calls.append(screen)
         scr.session = FakeSession()
-        scr.key_cancel()
-        self.assertEqual(session_calls, [scr])
+        scr.key_cancel()   # no raise + no `session.close` retry; no double close
+        self.assertEqual(session_calls, [])
 
 
 class TestRealSessionNavigation(unittest.TestCase):
@@ -321,3 +320,13 @@ class TestEnigma2ActionCoverage(unittest.TestCase):
         self.assertIn("MediaScreen", opened_names)
         self.assertIn("AboutScreen", opened_names)
         # MessageBox dialogs are verified separately with `Screens.MessageBox` stubs; no fake requirement here.
+
+
+class TestMediaCancelOnce(unittest.TestCase):
+    def test_media_screen_key_cancel_calls_close_once(self):
+        scr = MediaScreen(session=None, items=_items())
+        calls = []
+        scr.close = lambda *args, **kwargs: calls.append(1)  # type: ignore[method-assign]
+        scr.key_cancel()
+        scr.key_cancel()   # `_closing` guard prevents duplicate close
+        self.assertEqual(calls, [1])

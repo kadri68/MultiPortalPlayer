@@ -152,37 +152,24 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         return None
 
     def key_cancel(self) -> Any:
-        """Cancel/Back؛ `self.close()` آمن وفعلي + session fallback + logs."""
-        append_log("key_cancel", "enter %s" % self.__class__.__name__)
+        """EXIT/Cancel؛ `Screen.close(self, *retval)` مرة واحدة + logs؛ لا fallbacks تضاعف close."""
         try:
-            append_log("key_cancel", "before self.close() on %s" % self.__class__.__name__)
+            if getattr(self, "_closing", False):
+                append_log("key_cancel", "already closing; skipped duplicate on %s" % self.__class__.__name__)
+                return None
+            if getattr(self, "_closed", False):
+                append_log("key_cancel", "already closed; skipped duplicate on %s" % self.__class__.__name__)
+                return None
+            self._closing = True
+            append_log("key_cancel", "Screen.close(self) called on %s" % self.__class__.__name__)
             close = getattr(self, "close", None)
             if callable(close):
-                result = close()
-                append_log("key_cancel", "after self.close() on %s result=%r" % (self.__class__.__name__, result))
-                return result
-            append_log("key_cancel", "self.close missing; trying session.close")
-            session = getattr(self, "session", None)
-            if session is not None and callable(getattr(session, "close", None)):
-                session.close(self)
-                append_log("key_cancel", "session.close returned")
-                return None
-            append_log("key_cancel", "no close method available")
+                return close()          # `Screen.close(self)`; one close only
+            return None
         except Exception as exc:  # noqa: BLE001
-            append_log("key_cancel", "self.close failed; trying session.close fallback\n%s" % exc)
-            log_exception("key_cancel.self.close:%s" % self.__class__.__name__, exc)
-            try:
-                session = getattr(self, "session", None)
-                if session is not None and callable(getattr(session, "close", None)):
-                    session.close(self)
-                    append_log("key_cancel", "session.close fallback returned")
-                    return None
-            except Exception as fallback_exc:  # noqa: BLE001
-                log_exception("key_cancel.session.close_fallback:%s" % self.__class__.__name__, fallback_exc,
-                              show_message=True, session=getattr(self, "session", None))
-                return None
-            log_exception("key_cancel", exc, show_message=True, session=getattr(self, "session", None))
-        return None
+            # لا نفتح شاشات؛ لا session.close fallback؛ لا MessageBox يزادد close. الخطأ يُسجّل فقط.
+            log_exception("key_cancel:%s" % self.__class__.__name__, exc)
+            return None
 
     def key_red(self) -> Any:
         try:
