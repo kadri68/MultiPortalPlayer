@@ -12,12 +12,12 @@ try:
     from ..developer import (DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME,
                              DEVELOPER_PHONE, DEVELOPER_REGION, DEVELOPER_SCHOOL,
                              DEVELOPER_TITLE, developer_info, phone_ltr, phone_tel_uri)
-    from .base_screen import SafeScreen
+    from .base_screen import SafeScreen, _set_component_text
 except ImportError:  # pragma: no cover
     from developer import (DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME,  # type: ignore
                            DEVELOPER_PHONE, DEVELOPER_REGION, DEVELOPER_SCHOOL,
                            DEVELOPER_TITLE, developer_info, phone_ltr, phone_tel_uri)
-    from ui.base_screen import SafeScreen  # type: ignore
+    from ui.base_screen import SafeScreen, _set_component_text  # type: ignore
 
 SKIN_NAME = "about_fhd.xml"
 
@@ -49,8 +49,25 @@ class AboutScreen(SafeScreen):
         }
 
     def refresh(self) -> Dict[str, Any]:
-        self.model = self.build_model()
-        return self.model
+        try:
+            self.model = self.build_model()
+            m = self.model
+            _set_component_text(self, "name", m["full_name"])
+            _set_component_text(self, "role", m["title_role"])
+            _set_component_text(self, "school", m["school"])
+            _set_component_text(self, "region", m["region"])
+            _set_component_text(self, "email", m["email"])
+            _set_component_text(self, "phone", m["phone_ltr"])   # LTR isolate
+            return self.model
+        except Exception as exc:  # noqa: BLE001
+            # CrashLogger إن توفر في base_screen.log_exception؛ لا نسقط enigma2
+            try:
+                from .crash_logger import log_exception
+                log_exception("AboutScreen.refresh", exc)
+            except Exception:  # noqa: BLE001
+                # fallback print only؛ لا `pass`
+                print("AboutScreen.refresh error: %s" % exc)
+            return getattr(self, "model", {})
 
     def as_text(self) -> str:
         """نص عربي RTL مع الهاتف LTR."""

@@ -175,3 +175,56 @@ class TestMenuListWithoutInvalidate(unittest.TestCase):
         self.assertIn("قناة", menu_list.received[0])
         self.assertEqual(menu_list.received[1], "plain")
         self.assertFalse(hasattr(menu_list, "invalidate"))
+
+
+class TestPortalActionMapAndReliability(unittest.TestCase):
+    def test_portal_screen_source_rows_are_populated_and_builtin_merged(self):
+        scr = PortalScreen(session=None)
+        self.assertGreaterEqual(scr.model["source_count"], 1)
+        self.assertGreaterEqual(len(scr.items), 1)
+        names = [str(row) for row in scr.items]
+        self.assertTrue(any("M3U" in row or "MultiPortalPlayer" in row or "قنوات" in row for row in names))
+        self.assertTrue(any(getattr(s, "id", "") == "builtin-arabic-m3u" for s in scr.sources))
+
+    def test_all_required_key_handlers_exist_and_are_callable(self):
+        scr = PortalScreen(session=None)
+        for key in ("ok", "cancel", "red", "green", "yellow", "blue", "menu", "info", "up", "down", "left", "right"):
+            with self.subTest(key=key):
+                handler = getattr(scr, "key_" + key, None)
+                self.assertTrue(callable(handler), "key_%s handler=none" % key)
+                handler()   # no AttributeError / silent crash
+
+    def test_key_cancel_calls_self_close(self):
+        scr = PortalScreen(session=None)
+        called = []
+        scr.close = lambda *args, **kwargs: called.append(True)  # type: ignore[method-assign]
+        result = scr.key_cancel()
+        self.assertIsNone(result)
+        self.assertEqual(called, [True])
+
+    def test_key_cancel_logs_exception_instead_of_restart_or_raise(self):
+        scr = PortalScreen(session=None)
+        def boom(*args, **kwargs):
+            raise RuntimeError("close failed")
+        scr.close = boom  # type: ignore[method-assign]
+        try:
+            scr.key_cancel()
+        except Exception as exc:  # noqa: BLE001
+            self.fail("key_cancel must not raise: %s" % exc)
+
+    def test_refresh_and_set_items_are_crash_guarded(self):
+        scr = PortalScreen(session=None)
+        original_set_items = scr.set_items
+        def bad_set_items(items):
+            raise RuntimeError("list failed")
+        scr.set_items = bad_set_items  # type: ignore[method-assign]
+        try:
+            scr.refresh()   # internally fallback also calls safe `set_items`; never raises
+        except Exception as exc:  # noqa: BLE001
+            self.fail("refresh must not raise: %s" % exc)
+        scr.set_items = original_set_items  # type: ignore[method-assign]
+        scr.items = []
+        try:
+            original_set_items([{"name": "X", "type": "M3U"}])
+        except Exception as exc:  # noqa: BLE001
+            self.fail("set_items must not raise: %s" % exc)

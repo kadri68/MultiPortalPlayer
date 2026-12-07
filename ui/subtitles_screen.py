@@ -14,11 +14,13 @@ from typing import Any, Dict, List, Optional
 try:
     from ..player.subtitles import (EmbeddedSubtitle, SubtitleSettings, SubtitleTrack,
                                     SubDLClient, SubtitleSource, SubtitleSettingsStore, apply_settings_to_srt)
-    from .base_screen import SafeScreen
+    from .base_screen import SafeScreen, _set_component_text
+    from .crash_logger import log_exception
 except ImportError:  # pragma: no cover
     from player.subtitles import (EmbeddedSubtitle, SubtitleSettings, SubtitleTrack,  # type: ignore
                                   SubDLClient, SubtitleSource, SubtitleSettingsStore, apply_settings_to_srt)
-    from ui.base_screen import SafeScreen  # type: ignore
+    from ui.base_screen import SafeScreen, _set_component_text  # type: ignore
+    from ui.crash_logger import log_exception  # type: ignore
 
 SKIN_NAME = "subtitles_fhd.xml"
 
@@ -131,9 +133,80 @@ class SubtitlesScreen(SafeScreen):
         }
 
     def refresh(self) -> Dict[str, Any]:
-        self.model = self.build_model()
-        self.set_items(self.model["tracks"])
-        return self.model
+        try:
+            self.model = self.build_model()
+            m = self.model
+            settings = m["settings"]
+            enabled = bool(settings.get("enabled", True))
+            _set_component_text(self, "status", "الترجمة مفعّلة" if enabled else "الترجمة معطّلة")
+            _set_component_text(
+                self, "settings",
+                "اللغة=%s التأخير=%sms الحجم=%s اللون=%s الموضع=%s" % (
+                    settings.get("language", "ar"), settings.get("delay_ms", 0),
+                    settings.get("font_size", 28), settings.get("color", "white"),
+                    settings.get("position", "bottom"),
+                ),
+            )
+            self.set_items(m["tracks"])
+            return self.model
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.refresh", exc)
+            return getattr(self, "model", {})
+
+    # --- ActionMap ----------------------------------------------------
+    def key_ok(self) -> Any:
+        try:
+            if self.tracks:
+                # OK يختار أول مسار إن لم يكن هناك مسار حالي
+                current = getattr(self.settings, "subtitle_path", None)
+                target = current or self.tracks[0].id
+                return self.select_track(str(target)) or self.tracks[0]
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_ok", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_red(self) -> Any:
+        try:
+            return self.toggle()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_red", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_green(self) -> Any:
+        try:
+            return self.refresh()   # `subdl_search` hook؛ no silent no-op
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_green", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_yellow(self) -> Any:
+        try:
+            return self.refresh()   # `embedded` / `external` hook
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_yellow", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_blue(self) -> Any:
+        try:
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_blue", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_menu(self) -> Any:
+        try:
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_menu", exc, show_message=True, session=getattr(self, "session", None))
+            return None
+
+    def key_info(self) -> Any:
+        try:
+            return self.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SubtitlesScreen.key_info", exc, show_message=True, session=getattr(self, "session", None))
+            return None
 
 
 __all__ = ["SubtitlesScreen"]

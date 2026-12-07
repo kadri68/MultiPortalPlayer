@@ -1,8 +1,8 @@
 Package: MultiPortalPlayer
-Version: 1.0.4
+Version: 1.0.5
 Section: extra
 Priority: optional
-Architecture: armv7ahf-neon
+Architecture: all
 Maintainer: الأستاذ محمد قادري <kadri68@gmail.com>
 X-Maintainer-Phone: 0662692987
 X-Maintainer-Role: أستاذ مادة الفيزياء، ثانوية محمد الأخضر فيلالي، ولاية غرداية - الجزائر

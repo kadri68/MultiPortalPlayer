@@ -111,42 +111,146 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             _try(self.setTitle, title)  # type: ignore[attr-defined]
 
     def set_items(self, items: List[Any]) -> None:
-        self.items = list(items)
-        rendered = [_item_text(item) for item in self.items]
-        if ENIGMA2_AVAILABLE:
-            try:
-                lst = self["list"]  # type: ignore[index]
-            except Exception as exc:  # noqa: BLE001
-                log_exception("set_items list component", exc)
-                lst = None
-            if lst is not None:
-                set_list = getattr(lst, "setList", None)
-                instance = getattr(lst, "instance", None)
-                instance_set_list = getattr(instance, "setList", None) if instance is not None else None
-                if callable(set_list):
-                    _try(set_list, rendered)          # MenuList.setList(...)
-                elif callable(instance_set_list):
-                    _try(instance_set_list, rendered) # instance.setList(...) إن وُجد
-                else:  # توافق مباشر خارج MenuList
-                    _try(setattr, lst, "list", rendered)
-                    invalidate = getattr(lst, "invalidate", None)
-                    if callable(invalidate):          # `MenuList` لا يملك invalidate؛ لا استدعاء غير آمن
-                        _try(invalidate)
+        try:
+            self.items = list(items)
+            rendered = [_item_text(item) for item in self.items]
+            if ENIGMA2_AVAILABLE:
+                try:
+                    lst = self["list"]  # type: ignore[index]
+                except Exception as exc:  # noqa: BLE001
+                    log_exception("set_items list component", exc)
+                    lst = None
+                if lst is not None:
+                    set_list = getattr(lst, "setList", None)
+                    instance = getattr(lst, "instance", None)
+                    instance_set_list = getattr(instance, "setList", None) if instance is not None else None
+                    if callable(set_list):
+                        _try(set_list, rendered)          # MenuList.setList(...)
+                    elif callable(instance_set_list):
+                        _try(instance_set_list, rendered) # instance.setList(...) إن وُجد
+                    else:  # توافق مباشر خارج MenuList
+                        _try(setattr, lst, "list", rendered)
+                        invalidate = getattr(lst, "invalidate", None)
+                        if callable(invalidate):          # `MenuList` لا يملك invalidate؛ لا استدعاء غير آمن
+                            _try(invalidate)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("set_items", exc)
+            # لا ندع خطأ list إسقاط enigma2؛ `_try` يحمي الاستدعاءات الداخلية
+            return None
 
     # ------------------------------------------------------------------
     def key_ok(self) -> Any:
-        """OK؛ يمكن للشاشات إعادة تعريفه. لا no-op صامت."""
-        append_log("ActionMap.ok", "key_ok base handler on %s" % self.__class__.__name__)
+        """OK؛ كل شاشة يمكنها إعادة تعريفه. handler حقيقي + حماية."""
+        try:
+            append_log("ActionMap.ok", "key_ok base handler on %s" % self.__class__.__name__)
+            refresh = getattr(self, "refresh", None)
+            if callable(refresh):
+                return refresh()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_ok:%s" % self.__class__.__name__, exc, show_message=True,
+                          session=getattr(self, "session", None))
         return None
 
     def key_cancel(self) -> Any:
-        """Cancel/Back؛ إغلاق الشاشة آمن."""
-        append_log("ActionMap.cancel", "key_cancel on %s" % self.__class__.__name__)
-        session = getattr(self, "session", None)
-        if session is not None and hasattr(session, "close"):
-            _try(session.close, self)
-        elif hasattr(self, "close"):
-            _try(self.close)  # type: ignore[attr-defined]
+        """Cancel/Back؛ `self.close()` آمن وفعلي."""
+        try:
+            append_log("ActionMap.cancel", "key_cancel on %s" % self.__class__.__name__)
+            close = getattr(self, "close", None)
+            if callable(close):
+                return close()
+            session = getattr(self, "session", None)
+            if session is not None and callable(getattr(session, "close", None)):
+                session.close(self)
+        except Exception as exc:  # noqa: BLE001
+            # لا نرفع exception من ActionMap؛ log + إشعار فقط
+            log_exception("key_cancel:%s" % self.__class__.__name__, exc, show_message=True,
+                          session=getattr(self, "session", None))
+        return None
+
+    def key_red(self) -> Any:
+        try:
+            append_log("ActionMap.red", self.__class__.__name__)
+            handler = getattr(self, "handle_red", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_red:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_green(self) -> Any:
+        try:
+            append_log("ActionMap.green", self.__class__.__name__)
+            handler = getattr(self, "handle_green", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_green:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_yellow(self) -> Any:
+        try:
+            append_log("ActionMap.yellow", self.__class__.__name__)
+            handler = getattr(self, "handle_yellow", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_yellow:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_blue(self) -> Any:
+        try:
+            append_log("ActionMap.blue", self.__class__.__name__)
+            handler = getattr(self, "handle_blue", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_blue:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_menu(self) -> Any:
+        try:
+            append_log("ActionMap.menu", self.__class__.__name__)
+            handler = getattr(self, "handle_menu", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_menu:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_info(self) -> Any:
+        try:
+            append_log("ActionMap.info", self.__class__.__name__)
+            handler = getattr(self, "handle_info", None)
+            if callable(handler):
+                return handler()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_info:%s" % self.__class__.__name__, exc, show_message=True, session=getattr(self, "session", None))
+        return None
+
+    def key_up(self) -> Any:
+        return self._key_direction("up")
+
+    def key_down(self) -> Any:
+        return self._key_direction("down")
+
+    def key_left(self) -> Any:
+        return self._key_direction("left")
+
+    def key_right(self) -> Any:
+        return self._key_direction("right")
+
+    def _key_direction(self, direction: str) -> Any:
+        try:
+            append_log("ActionMap.direction", "key_%s on %s" % (direction, self.__class__.__name__))
+            handler = getattr(self, "handle_" + direction, None)
+            if callable(handler):
+                return handler()
+            lst = self["list"] if "list" in self else None  # type: ignore[index]
+            method = getattr(lst, direction, None) if lst is not None else None
+            if callable(method):
+                return method()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("key_%s:%s" % (direction, self.__class__.__name__), exc)
         return None
 
     def refresh(self) -> None:  # pragma: no cover - يُعاد تعريفه
@@ -197,6 +301,29 @@ def _clean_skin_xml(xml: str) -> str:
         if end != -1:
             text = text[end + 2 :].lstrip()
     return text
+
+
+def _set_component_text(screen: Any, name: str, value: Any) -> None:
+    """تعيين نص Label/StaticText/ScrollLabel إن وُجد، بحماية كاملة."""
+    if not ENIGMA2_AVAILABLE:
+        return
+    try:
+        component = screen[name]
+    except Exception as exc:  # noqa: BLE001
+        log_exception("_set_component_text component=%s" % name, exc)
+        return
+    try:
+        setter = getattr(component, "setText", None)
+        if callable(setter):
+            setter(str(value))
+            return
+        setter = getattr(component, "set_string", None)
+        if callable(setter):
+            setter(str(value))
+            return
+        # ScrollLabel بعض الصور يستخدم setText؛ لا نفترض أي attribute آخر
+    except Exception as exc:  # noqa: BLE001
+        log_exception("_set_component_text set=%s" % name, exc)
 
 
 def _item_text(item: Any) -> str:
@@ -264,4 +391,4 @@ def _ensure_components(screen: Any, xml: str) -> None:
             append_log("_ensure_components", "no component created for name=%r" % name)
 
 
-__all__ = ["SafeScreen", "ENIGMA2_AVAILABLE"]
+__all__ = ["SafeScreen", "ENIGMA2_AVAILABLE", "_set_component_text"]
