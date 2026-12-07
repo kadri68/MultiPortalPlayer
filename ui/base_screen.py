@@ -152,19 +152,36 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         return None
 
     def key_cancel(self) -> Any:
-        """Cancel/Back؛ `self.close()` آمن وفعلي."""
+        """Cancel/Back؛ `self.close()` آمن وفعلي + session fallback + logs."""
+        append_log("key_cancel", "enter %s" % self.__class__.__name__)
         try:
-            append_log("ActionMap.cancel", "key_cancel on %s" % self.__class__.__name__)
+            append_log("key_cancel", "before self.close() on %s" % self.__class__.__name__)
             close = getattr(self, "close", None)
             if callable(close):
-                return close()
+                result = close()
+                append_log("key_cancel", "after self.close() on %s result=%r" % (self.__class__.__name__, result))
+                return result
+            append_log("key_cancel", "self.close missing; trying session.close")
             session = getattr(self, "session", None)
             if session is not None and callable(getattr(session, "close", None)):
                 session.close(self)
+                append_log("key_cancel", "session.close returned")
+                return None
+            append_log("key_cancel", "no close method available")
         except Exception as exc:  # noqa: BLE001
-            # لا نرفع exception من ActionMap؛ log + إشعار فقط
-            log_exception("key_cancel:%s" % self.__class__.__name__, exc, show_message=True,
-                          session=getattr(self, "session", None))
+            append_log("key_cancel", "self.close failed; trying session.close fallback\n%s" % exc)
+            log_exception("key_cancel.self.close:%s" % self.__class__.__name__, exc)
+            try:
+                session = getattr(self, "session", None)
+                if session is not None and callable(getattr(session, "close", None)):
+                    session.close(self)
+                    append_log("key_cancel", "session.close fallback returned")
+                    return None
+            except Exception as fallback_exc:  # noqa: BLE001
+                log_exception("key_cancel.session.close_fallback:%s" % self.__class__.__name__, fallback_exc,
+                              show_message=True, session=getattr(self, "session", None))
+                return None
+            log_exception("key_cancel", exc, show_message=True, session=getattr(self, "session", None))
         return None
 
     def key_red(self) -> Any:
@@ -259,12 +276,21 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
 def _dispatch_key(screen: Any, key: str) -> Any:
     handler_name = "key_" + key
-    handler = getattr(screen, handler_name, None)
-    append_log("ActionMap", "key=%s screen=%s handler=%s" % (key, screen.__class__.__name__, handler_name if handler else "none"))
+    append_log("ActionMap", "before key=%s screen=%s handler_name=%s" % (key, screen.__class__.__name__, handler_name))
+    try:
+        handler = getattr(screen, handler_name, None)
+    except Exception as exc:  # noqa: BLE001
+        log_exception("ActionMap.getattr.%s:%s" % (key, screen.__class__.__name__), exc,
+                      show_message=True, session=getattr(screen, "session", None))
+        return None
+    append_log("ActionMap", "key=%s screen=%s handler=%s callable=%s" % (
+        key, screen.__class__.__name__, handler_name if handler else "none", callable(handler)))
     if not callable(handler):
         return None
     try:
-        return handler()
+        result = handler()
+        append_log("ActionMap", "after key=%s screen=%s result=%r" % (key, screen.__class__.__name__, result))
+        return result
     except Exception as exc:  # noqa: BLE001
         log_exception("ActionMap.%s:%s" % (key, screen.__class__.__name__), exc, show_message=True,
                       session=getattr(screen, "session", None))

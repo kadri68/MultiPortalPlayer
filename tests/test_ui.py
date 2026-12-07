@@ -228,3 +228,19 @@ class TestPortalActionMapAndReliability(unittest.TestCase):
             original_set_items([{"name": "X", "type": "M3U"}])
         except Exception as exc:  # noqa: BLE001
             self.fail("set_items must not raise: %s" % exc)
+
+
+class TestCancelSessionFallback(unittest.TestCase):
+    def test_key_cancel_session_close_fallback_when_self_close_fails(self):
+        scr = PortalScreen(session=None)
+        def bad_close(*args, **kwargs):
+            raise RuntimeError("self.close failed")
+        scr.close = bad_close  # type: ignore[method-assign]
+        session_calls = []
+        scr.session = types.SimpleNamespace(close=lambda screen=None: session_calls.append(screen)) if False else None
+        class FakeSession:
+            def close(self, screen=None):
+                session_calls.append(screen)
+        scr.session = FakeSession()
+        scr.key_cancel()
+        self.assertEqual(session_calls, [scr])
