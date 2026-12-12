@@ -2,9 +2,9 @@
 
 إضافة **Enigma2** متعددة المصادر مكتوبة بـ **Python**، مستوحاة من قدرات **MultiStalker Pro** ومطوّرة لتكون أكثر مرونة وقابلية للتوسع، **قابلة للنشر والتطوير المستمر على GitHub**. واجهات **FHD**، خيوط منفصلة للشبكة، معمارية نظيفة.
 
-- **الإصدار:** `1.1.0`
+- **الإصدار:** `1.1.1`
 - **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ لم يُختبر على جهاز حقيقي بعد)
-- **الاختبارات:** `python3 -m unittest discover -s tests` → **353 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
+- **الاختبارات:** `python3 -m unittest discover -s tests` → **365 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
 - **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: all` لـ VU+ Zero 4K؛ `ARCH=all` محمول)
 
 ---
@@ -73,13 +73,13 @@ MultiPortalPlayer/
 
 **أ) حزمة `.ipk`:**
 ```sh
-sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.1.0_all.ipk
+sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.1.1_all.ipk
 # انسخها للجهاز وثبّت:
-opkg install MultiPortalPlayer_1.1.0_all.ipk
+opkg install MultiPortalPlayer_1.1.1_all.ipk
 ```
 تُثبَّت في `/usr/lib/enigma2/python/Plugins/Extensions/MultiPortalPlayer`، ثم أعد تشغيل Enigma2 وافتح الإضافة من قائمة الإضافات. خصّص البناء:
 ```sh
-PACKAGE_NAME=MultiPortalPlayer VERSION=1.1.0 ARCH=all OUTPUT_DIR=dist sh build_ipk.sh
+PACKAGE_NAME=MultiPortalPlayer VERSION=1.1.1 ARCH=all OUTPUT_DIR=dist sh build_ipk.sh
 SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```
 
@@ -94,7 +94,7 @@ SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```sh
 python3 -m unittest discover -s tests -v
 ```
-**353 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`**. لا تُعدّل الملفات الموجودة.
+**365 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`** إضافة إلى محاكاة Enigma2 بوحدات وهمية في عملية منفصلة. لا تُعدّل الملفات الموجودة.
 
 ---
 
@@ -136,7 +136,7 @@ sources = load_sources("examples/sources.json")
 
 ## مفتاح SubDL (من ملف TXT — لا مفتاح مدمج)
 
-منذ 1.1.0 **لا يوجد أي مفتاح SubDL مدمج في الكود** (المفتاح القديم المنشور أُلغي ويجب عدم استعماله). ضع مفتاحك الخاص في ملف نصي بمجلد بيانات الإضافة على الجهاز:
+منذ 1.1.1 **لا يوجد أي مفتاح SubDL مدمج في الكود** (المفتاح القديم المنشور أُلغي ويجب عدم استعماله). ضع مفتاحك الخاص في ملف نصي بمجلد بيانات الإضافة على الجهاز:
 
 ```
 /etc/enigma2/MultiPortalPlayer/subdl_key.txt
@@ -170,13 +170,22 @@ http://x.example/list.m3u8
 
 رابط `get.php`/`player_api.php` الحاوي username/password يُكتشف حساب Xtream لا قائمة M3U. الحقول الفارغة في صيغة `|` تحفظ مواضعها، والقيم المقتبسة في `key=value` تحفظ المسافات و`#` والفواصل. أمثلة كاملة في `examples/sources.txt`.
 
-## أزرار الواجهة (1.1.0)
+## أزرار الواجهة (1.1.1)
 
 - **شاشة البوابات**: OK فتح المصدر (M3U/Xtream/Stalker — تحميل في خيط منفصل مع حالة تحميل)، RED مفضلة البوابة، GREEN بحث بالاسم، YELLOW إعادة استيراد ملفات TXT، BLUE الترجمة، MENU معلومات المطور، INFO تفاصيل آمنة (المضيف فقط).
 - **شاشة الوسائط**: GREEN تبديل التبويب (مباشر/أفلام/مسلسلات، تحميل كسول)، YELLOW تبديل التصنيف، OK تشغيل أو فتح حلقات مسلسل، Cancel رجوع من الحلقات، RED مفضلة العنصر، BLUE الترجمة، INFO تفاصيل منقّحة.
 - **شاشة الترجمة**: RED تفعيل/تعطيل، GREEN إعادة قراءة مفتاح SubDL من ملف TXT.
+- **المشغّل**: OK يفتح `MoviePlayer` القياسي في Enigma2 (شريط معلومات وإيقاف وخروج قياسي)؛ **EXIT داخل المشغّل** يرجع لقائمة القنوات ويستعيد الخدمة السابقة. الوضع التلقائي AUTO يستخدم مشغل النظام `4097` للقنوات المباشرة/HLS، ولا يستخدم exteplayer3/`5002` إلا عند وجود ترويسات مطلوبة وتوفر ServiceApp فعلياً.
+- **الخروج**: EXIT يغلق الشاشة الحالية مرة واحدة نظيفاً (إيقاف المؤقّتات وإبطال callbacks التحميل المعلقة وتعطيل ActionMap)؛ الخروج النهائي من شاشة البوابات يوقف أي خدمة بدأتها الإضافة بلا MoviePlayer ويستعيد الخدمة السابقة.
 
-## الأمان (1.1.0)
+## إصلاحات 1.1.1 (تشغيل/خروج على جهاز حقيقي)
+
+- مرجع الخدمة بصيغة بوكيهات Enigma2 القياسية: يُهرَّب `:` فقط إلى `%3a` وتبقى `//` والمسار والمنفذ والاستعلام، والاسم يبقى مقروءاً — بدل الترميز الكامل للرابط الذي منع تشغيل القنوات.
+- التشغيل عبر `Screens.InfoBar.MoviePlayer` بدل `playService` من داخل شاشة القائمة، مع حفظ/استعادة الخدمة السابقة وseek لموضع الاستئناف، وسقوط آمن إلى `playService` مع إخفاء القائمة وEXIT يوقف ويستعيد.
+- إغلاق نظيف لكل الشاشات، سجل بلا fsync لكل ضغطة وبحد حجم 512KB مع تدوير، وCache لفرز/صفوف القوائم الكبيرة حتى لا تتشنج الواجهة.
+- محاكاة Enigma2 بوحدات وهمية في `tests/test_enigma2_simulation.py` تغطي فتح/إغلاق كل الشاشات وكل الأزرار وMoviePlayer والخروج أثناء التحميل وcallbacks بعد الإغلاق والقوائم الفارغة والأخطاء المنقّحة وOK المتكرر وغياب nav/MoviePlayer وقائمة 20 ألف قناة.
+
+## الأمان (1.1.1)
 
 - لا أسرار مدمجة؛ كلمات المرور والتوكنات والمفاتيح تُنقَّح من رسائل الأخطاء والسجلات والعرض على الشاشة (`redact.py`)، والقوائم تعرض `scheme://host:port` فقط.
 - الجلب يقبل http/https فقط وبسقوف حجم (64MB للقوائم والاستجابات، 10MB لملفات الإعدادات، حدود لترجمة ZIP).
@@ -244,7 +253,7 @@ python3 -m pip install -r simulation/requirements-screenshots.txt
 ```sh
 git clone https://github.com/<user>/MultiPortalPlayer.git
 cd MultiPortalPlayer
-python3 -m unittest discover -s tests      # تأكد 353 OK
+python3 -m unittest discover -s tests      # تأكد 365 OK
 # عدّل وحدة واحدة + أضف اختباراً، ثم commit
 git checkout -b feature/my-feature
 git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
@@ -259,24 +268,24 @@ git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
 # 1) ارفع المشروع (إن لم يكن لديك مستودع)
 git init
 git add -A
-git commit -m "MultiPortalPlayer 1.1.0 — stages 1-4"
+git commit -m "MultiPortalPlayer 1.1.1 — stages 1-4"
 git remote add origin https://github.com/<user>/MultiPortalPlayer.git
 git branch -M main
 git push -u origin main
 
 # 2) شغّل الاختبارات وابنِ الحزمة
 python3 -m unittest discover -s tests
-VERSION=1.1.0 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.1.0_all.ipk
+VERSION=1.1.1 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.1.1_all.ipk
 
 # 3) أنشئ tag وأصدر
-git tag -a v1.1.0 -m "MultiPortalPlayer 1.1.0"
-git push origin v1.1.0
+git tag -a v1.1.1 -m "MultiPortalPlayer 1.1.1"
+git push origin v1.1.1
 # GitHub CLI (اختياري):
-gh release create v1.1.0 dist/MultiPortalPlayer_1.1.0_all.ipk \
-   --title "MultiPortalPlayer 1.1.0" \
+gh release create v1.1.1 dist/MultiPortalPlayer_1.1.1_all.ipk \
+   --title "MultiPortalPlayer 1.1.1" \
    --notes "Stalker/Ministra + Xtream + M3U + JSON/TXT; favorites; resume; SubDL subtitles; advanced search; FHD UI; IPK."
 ```
-أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.1.0 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.1.0`. عدّل `VERSION` عند البناء و`CONTROL/control`.
+أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.1.1 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.1.1`. عدّل `VERSION` عند البناء و`CONTROL/control`.
 
 ---
 

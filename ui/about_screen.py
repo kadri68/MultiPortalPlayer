@@ -49,6 +49,8 @@ class AboutScreen(SafeScreen):
         }
 
     def refresh(self) -> Dict[str, Any]:
+        if self.is_closed:
+            return self.model
         try:
             self.model = self.build_model()
             m = self.model

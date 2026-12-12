@@ -24,16 +24,18 @@ try:
     from ..player.resume import ResumeManager, key_for_media_item
     from ..player.stream_url import PlayerMode, from_media_item, resolve_player_url
     from ..redact import redact_text, redact_url, safe_url_label
-    from .base_screen import SafeScreen, _set_component_text
-    from .crash_logger import log_exception
+    from .base_screen import (SafeScreen, _set_component_text, note_playback_started,
+                              note_playback_stopped, stop_unmanaged_playback)
+    from .crash_logger import append_log, log_exception
 except ImportError:  # pragma: no cover
     from models import Favorite, FavoriteKind  # type: ignore
     from providers.media import MediaItem, MediaKind  # type: ignore
     from player.resume import ResumeManager, key_for_media_item  # type: ignore
     from player.stream_url import PlayerMode, from_media_item, resolve_player_url  # type: ignore
     from redact import redact_text, redact_url, safe_url_label  # type: ignore
-    from ui.base_screen import SafeScreen, _set_component_text  # type: ignore
-    from ui.crash_logger import log_exception  # type: ignore
+    from ui.base_screen import (SafeScreen, _set_component_text, note_playback_started,  # type: ignore
+                                note_playback_stopped, stop_unmanaged_playback)
+    from ui.crash_logger import append_log, log_exception  # type: ignore
 
 SKIN_NAME = "media_fhd.xml"
 
@@ -106,6 +108,20 @@ class MediaScreen(SafeScreen):
         self.last_playback: Any = None
         self.last_info = ""
         self.pending_seek_seconds = 0.0
+        # حالة المشغّل: منع OK المتكرر، واستعادة الخدمة السابقة عند الإغلاق
+        self._playback_pending = False
+        self._player_active = False
+        self._fallback_playing = False
+        self._previous_service_ref: Any = None
+        self._playing_item: Optional[MediaItem] = None
+        self._seek_timer: Any = None
+        # Cache القائمة الكبيرة: لا إعادة فرز/بناء صفوف عند كل refresh
+        self._items_version = 0
+        self._visible_cache_key: Any = None
+        self._visible_cache: List[MediaItem] = []
+        self._rows_cache_key: Any = None
+        self._rows_cache: List[Dict[str, Any]] = []
+        self._categories_cache: Dict[Any, List[Any]] = {}
         # بيانات التبويبات/التصنيفات
         self.all_items: List[MediaItem] = list(items or [])
         self._tab_items: Dict[str, List[MediaItem]] = {}
@@ -162,6 +178,8 @@ class MediaScreen(SafeScreen):
     # ------------------------------------------------------------------
     def load_tab(self, tab: str, *, force: bool = False) -> None:
         """تحميل تبويب من المزوّد/M3U في الخلفية إن لم يكن محمّلاً."""
+        if self.is_closed:
+            return
         if tab not in _TABS:
             tab = _TAB_LIVE
         if not force and tab in self._loaded_tabs and not self._is_m3u():
@@ -194,8 +212,8 @@ class MediaScreen(SafeScreen):
             return {"items": items, "categories": categories}
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq:
-                return  # نتيجة قديمة (تبديل سريع) — تُهمل
+            if seq != self._load_seq or self.is_closed:
+                return  # نتيجة قديمة أو شاشة مغلقة — تُهمل تماماً
             self.loading = False
             if exc is not None:
                 self.error = redact_text(str(exc)) or exc.__class__.__name__
@@ -213,6 +231,7 @@ class MediaScreen(SafeScreen):
                     if result["categories"] or tab not in self._tab_categories:
                         self._tab_categories[tab] = list(result["categories"])
                     self._loaded_tabs.add(tab)
+            self._invalidate_items_cache()
             self.refresh()
 
         self.run_background(work, on_done, executor=self.executor)
@@ -233,11 +252,18 @@ class MediaScreen(SafeScreen):
             if not getattr(item, "source_name", None):
                 item.source_name = getattr(self.source, "name", None)
 
+    def _invalidate_items_cache(self) -> None:
+        self._items_version += 1
+        self._visible_cache_key = None
+        self._rows_cache_key = None
+        self._categories_cache.clear()
+
     # ------------------------------------------------------------------
     # إعدادات العرض
     # ------------------------------------------------------------------
     def set_items_source(self, items: List[MediaItem]) -> None:
         self.all_items = list(items)
+        self._invalidate_items_cache()
         self._tab_items.clear()
         self._loaded_tabs.clear()
         self._episodes = None
@@ -245,9 +271,10 @@ class MediaScreen(SafeScreen):
         self.refresh()
 
     def set_tab(self, tab: str) -> None:
-        if tab not in _TABS:
+        if tab not in _TABS or self.is_closed:
             return
         self.active_tab = tab
+        self._invalidate_items_cache()
         self._episodes = None
         self._episodes_series = None
         if self._needs_remote_load() and (self._is_m3u() and not self.all_items
@@ -258,10 +285,12 @@ class MediaScreen(SafeScreen):
 
     def set_filter(self, text: str) -> None:
         self.filter_text = text or ""
+        self._invalidate_items_cache()
         self.refresh()
 
     def set_sort(self, sort_by: str) -> None:
         self.sort_by = sort_by or "name"
+        self._invalidate_items_cache()
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -272,13 +301,21 @@ class MediaScreen(SafeScreen):
         if not self._is_m3u() and (self.provider is not None or self.provider_factory is not None
                                    or self.source is not None):
             return list(self._tab_categories.get(tab, []))
-        # M3U/ثابت: مجموعات محلية من العناصر نفسها
+        # M3U/ثابت: مجموعات محلية من العناصر نفسها (مخزّنة؛ قائمة كبيرة)
+        cache_key = (tab, self._items_version)
+        cached = self._categories_cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
         groups: List[str] = []
+        seen = set()
         for item in self._static_tab_items(tab):
             group = (item.group or item.category_name or "").strip()
-            if group and group not in groups:
+            if group and group not in seen:
+                seen.add(group)
                 groups.append(group)
-        return [_LocalCategory(g) for g in sorted(groups, key=str.lower)]
+        result = [_LocalCategory(g) for g in sorted(groups, key=str.lower)]
+        self._categories_cache[cache_key] = result
+        return list(result)
 
     def current_category(self, tab: Optional[str] = None) -> Optional[Any]:
         tab = tab or self.active_tab
@@ -300,6 +337,7 @@ class MediaScreen(SafeScreen):
         total = len(categories) + 1
         index = (self._category_index.get(self.active_tab, 0) + 1) % total
         self._category_index[self.active_tab] = index
+        self._invalidate_items_cache()
         category = self.current_category()
         self.status = "التصنيف: %s" % (getattr(category, "name", "") if category else "الكل")
         if not self._is_m3u() and self._needs_remote_load():
@@ -318,13 +356,23 @@ class MediaScreen(SafeScreen):
         return [i for i in self.all_items if i.kind in kinds]
 
     def visible_items(self) -> List[MediaItem]:
+        """العناصر الظاهرة مع Cache: الفرز/الفلترة مرة واحدة لكل تغيير فعلي.
+
+        قبل ذلك كان كل `current_item` وكل `refresh` يعيد فرز قائمة قد
+        تضم عشرات آلاف القنوات على خيط الواجهة.
+        """
+        category = self.current_category() if self._episodes is None else None
+        key = (self._items_version, self.active_tab, self.filter_text, self.sort_by,
+               id(self._episodes) if self._episodes is not None else None,
+               str(getattr(category, "id", "")) if category is not None else "")
+        if key == self._visible_cache_key:
+            return self._visible_cache
         if self._episodes is not None:
             items = list(self._episodes)
         elif not self._is_m3u() and self.active_tab in self._tab_items:
             items = list(self._tab_items[self.active_tab])
         else:
             items = self._static_tab_items(self.active_tab)
-            category = self.current_category()
             if category is not None:
                 name = getattr(category, "name", "")
                 items = [i for i in items
@@ -333,7 +381,10 @@ class MediaScreen(SafeScreen):
         if self.filter_text:
             needle = self.filter_text.lower()
             items = [i for i in items if needle in (i.name or "").lower()]
-        return self._sorted(items)
+        result = self._sorted(items)
+        self._visible_cache_key = key
+        self._visible_cache = result
+        return result
 
     def _sorted(self, items: List[MediaItem]) -> List[MediaItem]:
         key = self.sort_by
@@ -351,13 +402,20 @@ class MediaScreen(SafeScreen):
     def build_model(self) -> Dict[str, Any]:
         vis = self.visible_items()
         category = self.current_category()
+        rows_key = (self._visible_cache_key, self._items_version)
+        if rows_key == self._rows_cache_key:
+            rows = self._rows_cache
+        else:
+            rows = [self._row(i) for i in vis]
+            self._rows_cache_key = rows_key
+            self._rows_cache = rows
         return {
             "title": self.title_text,
             "active_tab": self.active_tab,
             "tabs": list(_TABS),
             "tab_labels": [_TAB_LABELS[t] for t in _TABS],
             "count": len(vis),
-            "items": [self._row(i) for i in vis],
+            "items": rows,
             "filter": self.filter_text,
             "sort_by": self.sort_by,
             "loading": bool(self.loading),
@@ -395,8 +453,10 @@ class MediaScreen(SafeScreen):
         }
 
     def refresh(self) -> Dict[str, Any]:
+        if self.is_closed:
+            return self.model
         self.model = self.build_model()
-        rows = list(self.model["items"])
+        rows = self.model["items"]
         if not rows and self.loading:
             rows = [{"name": "جارٍ التحميل…", "type": _TAB_LABELS[self.active_tab], "url": ""}]
         elif not rows and self.error:
@@ -468,6 +528,7 @@ class MediaScreen(SafeScreen):
             self.refresh()
             return False
         added = bool(self.storage.toggle_favorite(self._favorite_for(item)))
+        self._rows_cache_key = None
         self.show_message("المفضلة", "%s: %s" % (
             "أُضيفت إلى المفضلة" if added else "أُزيلت من المفضلة", item.name))
         self.refresh()
@@ -491,6 +552,8 @@ class MediaScreen(SafeScreen):
     def key_ok(self) -> Any:
         """OK: مسلسل → حلقاته؛ عنصر قابل للتشغيل → حلّ الرابط ثم تشغيل."""
         try:
+            if self.is_closed or self._playback_pending or self._player_active or self._fallback_playing:
+                return self.last_playback
             current = self.current_item()
             if current is None:
                 if self.error:
@@ -506,6 +569,8 @@ class MediaScreen(SafeScreen):
 
     def open_series(self, item: MediaItem) -> Any:
         """تحميل حلقات مسلسل في الخلفية وعرضها (Cancel يرجع للقائمة)."""
+        if self.is_closed or self._playback_pending or self._player_active:
+            return self.model
         self._load_seq += 1
         seq = self._load_seq
         self.loading = True
@@ -526,7 +591,7 @@ class MediaScreen(SafeScreen):
             return episodes
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq:
+            if seq != self._load_seq or self.is_closed:
                 return
             self.loading = False
             if exc is not None:
@@ -538,6 +603,7 @@ class MediaScreen(SafeScreen):
                 self.status = ""
                 self._episodes = list(result)
                 self._episodes_series = item
+            self._invalidate_items_cache()
             self.refresh()
 
         self.run_background(work, on_done, executor=self.executor)
@@ -566,7 +632,15 @@ class MediaScreen(SafeScreen):
             extra=dict(extra) if isinstance(extra, dict) else {})
 
     def play_item(self, item: MediaItem, *, restart: bool = False) -> Any:
-        """حلّ رابط التشغيل في الخلفية ثم playService مع موضع الاستئناف."""
+        """حلّ رابط التشغيل في الخلفية ثم فتح MoviePlayer (أو سقوط آمن).
+
+        ضغط OK المتكرر أثناء التجهيز/التشغيل يُهمل حتى لا تُفتح عدة
+        مشغّلات فوق بعضها وتعلّق النافيقيشن.
+        """
+        if self.is_closed or self._playback_pending or self._player_active or self._fallback_playing:
+            return self.last_playback
+        self._playback_pending = True
+        self._playing_item = item
         self._load_seq += 1
         seq = self._load_seq
         self.loading = True
@@ -581,9 +655,11 @@ class MediaScreen(SafeScreen):
             return self.playback_for(item, restart=restart, resolved_url=url)
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq:
+            if seq != self._load_seq or self.is_closed:
+                self._playback_pending = False
                 return
             self.loading = False
+            self._playback_pending = False
             if exc is not None:
                 self.error = redact_text(str(exc)) or exc.__class__.__name__
                 self.status = "تعذّر التشغيل"
@@ -618,8 +694,22 @@ class MediaScreen(SafeScreen):
                     return _extract_url(url)
         return item.stream_url
 
+    def _capture_previous_service(self, nav: Any) -> Any:
+        getter = getattr(nav, "getCurrentlyPlayingServiceReference", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen previous service", exc)
+        return None
+
     def _start_playback(self, playback: Any) -> bool:
-        """playService على الجهاز؛ خارج Enigma2 يُحفظ الموضع فقط."""
+        """فتح MoviePlayer القياسي؛ سقوط إلى playService عند غيابه فقط.
+
+        MoviePlayer يعطي شريط معلومات وإيقافاً وخروجاً قياسياً بـEXIT،
+        وإغلاقه يرجع لقائمة القنوات. التشغيل المباشر من شاشة القائمة
+        كان يترك القائمة فوق الفيديو بلا تحكم قياسي.
+        """
         position = float(playback.extra.get("start_position_seconds") or 0.0)
         self.pending_seek_seconds = position
         session = getattr(self, "session", None)
@@ -627,14 +717,68 @@ class MediaScreen(SafeScreen):
         if nav is None or not callable(getattr(nav, "playService", None)):
             playback.extra["seek_applied"] = False
             playback.extra["pending_seek_seconds"] = position
+            playback.extra["player"] = "none"
+            return False
+        # لا نمرّر خدمة غير صالحة لطبقة C++ أبداً: مخطط معروف + مرجع صالح
+        url = (playback.url or "").strip()
+        scheme = url.split(":", 1)[0].lower() if ":" in url else ""
+        if scheme not in ("http", "https", "rtsp", "rtmp", "udp", "rtp"):
+            self.error = "رابط بث غير صالح"
+            self.show_message("خطأ في التشغيل", self.error)
             return False
         try:
             from enigma import eServiceReference  # type: ignore
-            nav.playService(eServiceReference(playback.service_reference))
+            ref = eServiceReference(playback.service_reference)
+            valid = getattr(ref, "valid", None)
+            if callable(valid) and not valid():
+                raise ValueError("مرجع خدمة غير صالح")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("MediaScreen eServiceReference", exc, show_message=True, session=session)
+            self.error = redact_text(str(exc))
+            return False
+
+        previous = self._capture_previous_service(nav)
+        self._previous_service_ref = previous
+
+        # 1) MoviePlayer القياسي عبر openWithCallback
+        movie_player = None
+        try:
+            from Screens.InfoBar import MoviePlayer  # type: ignore
+            movie_player = MoviePlayer
+        except Exception as exc:  # noqa: BLE001 - غيابه يعني سقوطاً آمناً لا خطأ
+            log_exception("MediaScreen MoviePlayer import", exc)
+        open_with_callback = getattr(session, "openWithCallback", None)
+        if movie_player is not None and callable(open_with_callback):
+            try:
+                self._player_active = True
+                note_playback_started(session, previous, ref, managed_by_movieplayer=True)
+                open_with_callback(self._on_movieplayer_closed, movie_player, ref)
+                playback.extra["player"] = "movieplayer"
+                append_log("playback.start", "MoviePlayer %s" % playback.name)
+                if position > 0:
+                    self._schedule_seek(position)
+                return True
+            except Exception as exc:  # noqa: BLE001 - جرّب السقوط الآمن
+                self._player_active = False
+                note_playback_stopped()
+                log_exception("MediaScreen MoviePlayer open", exc)
+
+        # 2) سقوط آمن: playService + إخفاء شاشة القائمة؛ EXIT يوقف ويستعيد
+        try:
+            nav.playService(ref)
         except Exception as exc:  # noqa: BLE001
             log_exception("MediaScreen playService", exc, show_message=True, session=session)
             self.error = redact_text(str(exc))
             return False
+        self._fallback_playing = True
+        note_playback_started(session, previous, ref, managed_by_movieplayer=False)
+        playback.extra["player"] = "playservice-fallback"
+        hide = getattr(self, "hide", None)
+        if callable(hide):
+            try:
+                hide()
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen hide for playback", exc)
         applied = self._apply_seek(position) if position > 0 else False
         playback.extra["seek_applied"] = applied
         playback.extra["pending_seek_seconds"] = 0.0 if applied else position
@@ -642,8 +786,100 @@ class MediaScreen(SafeScreen):
             self._schedule_seek(position)
         return True
 
+    def _stop_seek_timer(self) -> None:
+        timer = getattr(self, "_seek_timer", None)
+        self._seek_timer = None
+        if timer is not None:
+            if timer in self._ui_timers:
+                self._ui_timers.remove(timer)
+            stop = getattr(timer, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as exc:  # noqa: BLE001
+                    log_exception("MediaScreen seek timer stop", exc)
+
+    def _on_movieplayer_closed(self, *args: Any) -> None:
+        """إغلاق MoviePlayer: حفظ الاستئناف، استعادة السابقة، رجوع للقائمة."""
+        self._player_active = False
+        self._stop_seek_timer()
+        self._save_resume_position()
+        session = getattr(self, "session", None)
+        nav = getattr(session, "nav", None) if session is not None else None
+        previous = self._previous_service_ref
+        self._previous_service_ref = None
+        note_playback_stopped()
+        if nav is not None and previous is not None:
+            try:
+                now = self._capture_previous_service(nav)
+                # MoviePlayer نفسه قد يكون استعادها؛ لا نعيد تشغيلها ثانية
+                if now is None or str(now) != str(previous):
+                    nav.playService(previous)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen restore previous service", exc)
+        if not self.is_closed:
+            self.status = ""
+            self.refresh()
+
+    def _stop_fallback_playback(self) -> bool:
+        """EXIT أثناء سقوط playService: إيقاف/استعادة وإظهار القائمة."""
+        if not self._fallback_playing:
+            return False
+        self._save_resume_position()
+        self._stop_seek_timer()
+        self._fallback_playing = False
+        self._previous_service_ref = None
+        stop_unmanaged_playback(getattr(self, "session", None))
+        show = getattr(self, "show", None)
+        if callable(show):
+            try:
+                show()
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen show after playback", exc)
+        self.status = ""
+        self.refresh()
+        return True
+
+    def _save_resume_position(self) -> None:
+        """حفظ موضع المشاهدة الحالي إن أمكن (قبل استعادة الخدمة السابقة)."""
+        item = self._playing_item
+        if item is None or self.resume_manager is None:
+            return
+        session = getattr(self, "session", None)
+        nav = getattr(session, "nav", None) if session is not None else None
+        if nav is None:
+            return
+        try:
+            service = nav.getCurrentService() if callable(getattr(nav, "getCurrentService", None)) else None
+            seekable = service.seek() if service is not None and callable(getattr(service, "seek", None)) else None
+            getter = getattr(seekable, "getPlayPosition", None) if seekable is not None else None
+            if not callable(getter):
+                return
+            result = getter()
+            pts = result[1] if isinstance(result, (tuple, list)) and len(result) > 1 else result
+            seconds = float(pts) / 90000.0
+            if seconds > 0:
+                duration = float(getattr(item, "duration", 0) or 0) or None
+                self.resume_manager.save(
+                    key_for_media_item(item), seconds, duration_seconds=duration,
+                    name=item.name, kind=item.kind.value)
+                self._rows_cache_key = None
+        except Exception as exc:  # noqa: BLE001 - الحفظ لا يكسر الخروج
+            log_exception("MediaScreen save resume", exc)
+
+    def _on_close(self) -> None:
+        """إغلاق شاشة الوسائط: إبطال التحميلات وإيقاف سقوط غير مُدار."""
+        self._load_seq += 1
+        self._playback_pending = False
+        if self._fallback_playing:
+            self._fallback_playing = False
+            stop_unmanaged_playback(getattr(self, "session", None))
+        # MoviePlayer المفتوح يدير نفسه؛ لا نوقف خدمته من تحت الشاشة
+
     def _apply_seek(self, position_seconds: float) -> bool:
         """محاولة seek عبر واجهة الخدمة الحالية (PTS بـ 90kHz)."""
+        if self.is_closed:
+            return False
         session = getattr(self, "session", None)
         nav = getattr(session, "nav", None) if session is not None else None
         if nav is None or position_seconds <= 0:
@@ -664,11 +900,21 @@ class MediaScreen(SafeScreen):
         return False
 
     def _schedule_seek(self, position_seconds: float) -> None:
-        """إعادة محاولة seek بعد بدء التشغيل عبر eTimer إن توفر."""
+        """إعادة محاولة seek بعد بدء التشغيل عبر eTimer مسجّل يُوقف عند الإغلاق."""
         try:
             from enigma import eTimer  # type: ignore
             timer = eTimer()
-            timer.timeout.connect(lambda: self._apply_seek(position_seconds))
+
+            def _fire() -> None:
+                if timer in self._ui_timers:
+                    self._ui_timers.remove(timer)
+                if self._seek_timer is timer:
+                    self._seek_timer = None
+                if not self.is_closed and (self._player_active or self._fallback_playing):
+                    self._apply_seek(position_seconds)
+
+            timer.timeout.connect(_fire)
+            self._seek_timer = timer
             self._ui_timers.append(timer)
             try:
                 timer.start(1500, True)
@@ -703,11 +949,15 @@ class MediaScreen(SafeScreen):
     # أزرار
     # ------------------------------------------------------------------
     def key_cancel(self) -> Any:
-        """EXIT: من الحلقات يرجع لقائمة المسلسلات قبل إغلاق الشاشة."""
+        """EXIT: إيقاف سقوط التشغيل، أو رجوع من الحلقات، ثم إغلاق نظيف."""
+        if self._fallback_playing:
+            self._stop_fallback_playback()
+            return self.model
         if self._episodes is not None:
             self._episodes = None
             self._episodes_series = None
             self.status = ""
+            self._invalidate_items_cache()
             self.refresh()
             return self.model
         return super().key_cancel()

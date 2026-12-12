@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover
     from redact import redact_text  # type: ignore
     from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"
@@ -123,12 +123,8 @@ def main(session: Any = None, **kwargs: Any) -> Any:
 
     try:
         if session is not None and hasattr(session, "open"):
-            append_log("main session.open", "opening PortalScreen")
             session.open(PortalScreen)
-            append_log("main session.open", "session.open returned")
             return None
-        # بلا Enigma2: أنشئ الشاشة بأمان وأعدها
-        append_log("main headless", "constructing PortalScreen without session.open")
         screen = PortalScreen(session=session)
         return screen
     except Exception as exc:  # noqa: BLE001

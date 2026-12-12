@@ -42,10 +42,15 @@ class TestPlayerMode(unittest.TestCase):
         self.assertEqual(service_type_for(PlayerMode.SYSTEM, service_type=9999), 9999)
 
     def test_resolve_auto_without_enigma(self):
-        # بلا وحدة enigma → SYSTEM
-        self.assertIn(resolve_player_mode("auto"), (PlayerMode.SYSTEM, PlayerMode.EXTEPLAYER3))
+        # AUTO = SYSTEM/4097 افتراضياً حتى مع وجود ServiceApp؛
+        # لا 5002 إلا بترويسات مطلوبة + ServiceApp فعلي.
+        self.assertIs(resolve_player_mode("auto"), PlayerMode.SYSTEM)
+        self.assertIs(resolve_player_mode(None), PlayerMode.SYSTEM)
         self.assertIs(resolve_player_mode("exteplayer3"), PlayerMode.EXTEPLAYER3)
-        self.assertIs(resolve_player_mode(None), PlayerMode.SYSTEM if not _has_enigma() else PlayerMode.EXTEPLAYER3)
+        auto_headers = resolve_player_mode("auto", headers={"User-Agent": "UA"})
+        self.assertIn(auto_headers, (PlayerMode.SYSTEM, PlayerMode.EXTEPLAYER3))
+        if not _has_enigma():
+            self.assertIs(auto_headers, PlayerMode.SYSTEM)
 
 
 def _has_enigma():
@@ -59,14 +64,12 @@ def _has_enigma():
 class TestServiceReference(unittest.TestCase):
     def test_format_and_escaping(self):
         ref = build_service_reference(URL, name="My Channel", mode="exteplayer3")
-        self.assertTrue(ref.startswith("5002:0:1:0:0:0:0:0:0:0:"))
-        # URL مُهرَّب
-        self.assertNotIn("?token=a&b=c:", ref)
-        self.assertIn("My%20Channel", ref)
-        self.assertIn("HTTP%3A%2F%2F", ref.upper())
-        # 11 حقول قبل الـ URL + url + name
-        parts = ref.split(":")
-        self.assertEqual(parts[0], "5002")
+        # صيغة البوكيهات: يُهرَّب ':' فقط، وتبقى // والمسار والاستعلام
+        self.assertEqual(
+            ref,
+            "5002:0:1:0:0:0:0:0:0:0:http%3a//stream.example/live/1.ts?token=a&b=c:My Channel")
+        self.assertNotIn("%2F", ref)
+        self.assertNotIn("http%3A%2F%2F", ref)
 
     def test_system_mode_4097(self):
         ref = build_service_reference(URL, name="x", mode="system")
@@ -76,12 +79,34 @@ class TestServiceReference(unittest.TestCase):
         self.assertTrue(build_service_reference(URL, name="x", mode="gstplayer").startswith("5001:0:1:0:0:0:0:0:0:0:"))
 
     def test_name_sanitization(self):
-        ref = build_service_reference(URL, name="bad:name\nline")
-        self.assertNotIn("bad:name", ref)
+        ref = build_service_reference(URL, name="قناة: الأخبار|HD\nline")
+        self.assertTrue(ref.endswith(":قناة  الأخبار HD line"))
         self.assertNotIn("\n", ref)
 
     def test_escape_service_url(self):
-        self.assertEqual(escape_service_url("http://x/a b?y=1"), "http%3A%2F%2Fx%2Fa%20b%3Fy%3D1")
+        self.assertEqual(escape_service_url("http://x:8080/a b?y=1&z=2"),
+                         "http%3a//x%3a8080/a%20b?y=1&z=2")
+
+    def test_hls_reference_with_port_query_and_arabic_name(self):
+        ref = build_service_reference(
+            "https://cdn.example:8443/hls/chunklist.m3u8?token=abc&exp=123",
+            name="الجزيرة: مباشر", mode="auto")
+        self.assertEqual(
+            ref,
+            "4097:0:1:0:0:0:0:0:0:0:"
+            "https%3a//cdn.example%3a8443/hls/chunklist.m3u8?token=abc&exp=123:"
+            "الجزيرة  مباشر")
+
+    def test_headers_inline_only_for_5002(self):
+        hdrs = {"User-Agent": "UA Agent", "Referer": "http://ref.example/"}
+        ref_system = build_service_reference(URL, name="n", mode="system",
+                                             headers=hdrs, inline_headers=True)
+        self.assertNotIn("|", ref_system)
+        self.assertNotIn("User-Agent", ref_system)
+        ref_ext = build_service_reference(URL, name="n", mode="exteplayer3",
+                                          headers=hdrs, inline_headers=True)
+        self.assertIn("|User-Agent=UA%20Agent", ref_ext)
+        self.assertIn("http%3a//stream.example", ref_ext)
 
     def test_inline_headers_kodi(self):
         hdrs = {"User-Agent": "UA", "Referer": "http://ref/"}
@@ -90,7 +115,8 @@ class TestServiceReference(unittest.TestCase):
         self.assertIn("User-Agent=UA", with_h)
         self.assertIn("Referer=", with_h)
         ref = service_reference_with_headers(URL, hdrs, name="n", mode="exteplayer3")
-        self.assertIn("USER-AGENT%3DUA", ref.upper())  # أي شكل، لا يكسر
+        self.assertIn("|User-Agent=UA", ref)
+        self.assertIn("http%3a//stream.example/live/1.ts?token=a&b=c|", ref)
         # service_reference_with_headers لا يكسر
         self.assertTrue(ref.startswith("5002:0:1:0:0:0:0:0:0:0:"))
 
@@ -118,6 +144,12 @@ class TestPlayback(unittest.TestCase):
         self.assertTrue(pb.service_reference.startswith("5002:"))
         self.assertIn("User-Agent=UA", pb.url_with_headers)
         self.assertEqual(pb.subtitles, ["a.srt"])
+
+    def test_auto_playback_defaults_to_system_4097(self):
+        pb = make_playback(URL, name="Ch", mode="auto")
+        self.assertIs(pb.mode, PlayerMode.SYSTEM)
+        self.assertEqual(pb.service_type, 4097)
+        self.assertTrue(pb.service_reference.startswith("4097:0:1:0:0:0:0:0:0:0:http%3a//"))
 
     def test_from_media_item(self):
         item = MediaItem(id="1", name="World News", kind=MediaKind.LIVE, provider="xtream",

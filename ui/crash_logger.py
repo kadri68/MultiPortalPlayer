@@ -22,6 +22,9 @@ ERROR_LOG_PATH = os.environ.get("MULTIPORTALPLAYER_ERROR_LOG", "/tmp/MultiPortal
 # مسار ثانوي إن تعذر الكتابة في /tmp (لا يخفي الخطأ الأصلي)
 FALLBACK_ERROR_LOG_PATH = "/tmp/MultiPortalPlayer_error.log"
 
+# حدّ حجم السجل حتى لا يمتلئ /tmp ولا تتباطأ الكتابة على جهاز الاستقبال.
+MAX_LOG_BYTES = 512 * 1024
+
 
 def _format_exception(exc: Optional[BaseException] = None) -> str:
     if exc is not None:
@@ -36,8 +39,21 @@ def _format_exception(exc: Optional[BaseException] = None) -> str:
     return text
 
 
-def append_log(context: str, message: str) -> None:
-    """كتابة حدث تشخيصي فوري، مع fsync، إلى `/tmp/MultiPortalPlayer_error.log`."""
+def _rotate_if_needed(target: str) -> None:
+    """تدوير السجل عند تجاوز الحد: الحالي يصبح `.1` ويبدأ ملف جديد."""
+    try:
+        if os.path.getsize(target) > MAX_LOG_BYTES:
+            os.replace(target, target + ".1")
+    except OSError:
+        return  # لا يوجد ملف بعد أو تعذر التدوير؛ الكتابة التالية ستُظهر الخطأ
+
+
+def append_log(context: str, message: str, *, fsync: bool = False) -> None:
+    """كتابة حدث تشخيصي منقّح إلى `/tmp/MultiPortalPlayer_error.log`.
+
+    بلا fsync في المسار العادي: fsync لكل ضغطة زر على فلاش جهاز الاستقبال
+    كان مرشحاً قوياً لتشنج الواجهة. يُطلب fsync صراحة للأخطاء فقط.
+    """
     stamp = datetime.now().isoformat(timespec="milliseconds")
     # لا كلمة مرور/توكن/مفتاح في السجل أبداً: نقّح السياق والرسالة معاً
     block = "\n===== %s [%s] =====\n%s\n" % (stamp, redact_text(context), redact_text(message))
@@ -50,14 +66,15 @@ def append_log(context: str, message: str) -> None:
             directory = os.path.dirname(target) or "."
             if directory:
                 os.makedirs(directory, exist_ok=True)
+            _rotate_if_needed(target)
             with open(target, "a", encoding="utf-8", errors="replace") as fh:
                 fh.write(block)
                 fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError as fsync_exc:
-                    # بعض أنظمة الملفات لا تدعم fsync؛ الكتابة نفسها نجحت، لكن الخطأ ليس صامتاً
-                    print("[MultiPortalPlayer] fsync failed %s: %s" % (target, fsync_exc), file=sys.stderr)
+                if fsync:
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError as fsync_exc:
+                        print("[MultiPortalPlayer] fsync failed %s: %s" % (target, fsync_exc), file=sys.stderr)
             wrote = True
             break
         except Exception as log_exc:  # noqa: BLE001
@@ -79,7 +96,7 @@ def log_exception(context: str, exc: Optional[BaseException] = None, *, show_mes
                   session: Any = None) -> str:
     """تسجيل traceback كامل + إظهار `MessageBox` إن طُلب. يعيد النص المنقّح."""
     trace = redact_text(_format_exception(exc))
-    append_log(context, trace)
+    append_log(context, trace, fsync=True)  # الأخطاء فقط تستحق fsync
     try:
         print(redact_text("[MultiPortalPlayer] %s\n%s" % (context, trace)), file=sys.stderr)
     except Exception as print_exc:  # noqa: BLE001
@@ -130,4 +147,4 @@ def screen_guard(context: str, session: Any = None):
     return deco
 
 
-__all__ = ["ERROR_LOG_PATH", "append_log", "log_exception", "show_error_message", "screen_guard"]
+__all__ = ["ERROR_LOG_PATH", "MAX_LOG_BYTES", "append_log", "log_exception", "show_error_message", "screen_guard"]
