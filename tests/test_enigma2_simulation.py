@@ -117,15 +117,26 @@ class ActionMap:
     def destroy(self): self.destroyed = True
 
 class MenuList:
+    # broken=True يحاكي عطل الجهاز 1.2.0: up/down بلا أثر
+    # وgetCurrentIndex يعيد 0 دائماً، فلا يُدخل إلا العنصر الأول
+    # إن اعتمد الكود على تحديد MenuList الداخلي وحده.
+    broken = False
     def __init__(self, items=None):
         self.list = list(items or []); self.index = 0; self.set_calls = 0
-    def setList(self, items): self.list = list(items); self.set_calls += 1
-    def getCurrentIndex(self): return self.index
+    def setList(self, items):
+        self.list = list(items); self.set_calls += 1; self.index = 0
+    def getCurrentIndex(self): return 0 if MenuList.broken else self.index
     def moveToIndex(self, index): self.index = max(0, min(index, max(0, len(self.list)-1)))
-    def up(self): self.index = max(0, self.index - 1)
-    def down(self): self.index = min(max(0, len(self.list) - 1), self.index + 1)
-    def pageUp(self): self.index = max(0, self.index - 10)
-    def pageDown(self): self.index = min(max(0, len(self.list) - 1), self.index + 10)
+    def up(self):
+        if not MenuList.broken: self.index = max(0, self.index - 1)
+    def down(self):
+        if not MenuList.broken:
+            self.index = min(max(0, len(self.list) - 1), self.index + 1)
+    def pageUp(self):
+        if not MenuList.broken: self.index = max(0, self.index - 10)
+    def pageDown(self):
+        if not MenuList.broken:
+            self.index = min(max(0, len(self.list) - 1), self.index + 10)
     def destroy(self): self.destroyed = True
     # لا left/right عمداً: يجب أن يسقط الكود إلى pageUp/pageDown
 
@@ -160,9 +171,14 @@ class MoviePlayer(Screen):
              "switchChannelList": self.switchChannelList}, prio=0)
         self["DirectionActions"] = ActionMap(
             ["DirectionActions"],
-            {"up": self.switchChannelList, "down": self.switchChannelList,
+            # على الجهاز up/down لخدمة 4097 فتحا Movie Selection
+            {"up": self.showMovies, "down": self.showMovies,
              "left": lambda: setattr(self, "seeked", "left"),
              "right": lambda: setattr(self, "seeked", "right")}, prio=0)
+        self["MovieSelectionActions"] = ActionMap(
+            ["InfobarMovieSelectionActions", "MoviePlayerActions"],
+            {"showMovies": self.showMovies,
+             "showMovieSelection": self.showMovieSelection}, prio=0)
         self["OkCancelActions"] = ActionMap(
             ["OkCancelActions"],
             {"ok": self.switchChannelList, "cancel": self.leavePlayer}, prio=0)
@@ -172,6 +188,9 @@ class MoviePlayer(Screen):
     def switchChannelUp(self): self.session.service_list_opened += 1
     def switchChannelDown(self): self.session.service_list_opened += 1
     def switchChannelList(self): self.session.service_list_opened += 1
+    def showMovies(self): self.session.movie_selection_opened += 1
+    def showMovieSelection(self): self.session.movie_selection_opened += 1
+    def openMovieList(self): self.session.movie_selection_opened += 1
     def leavePlayer(self): self.close()
     def close(self, *retval):
         Screen.close(self, *retval)
@@ -220,7 +239,7 @@ class Session:
     def __init__(self, with_nav=True):
         self.nav = Nav() if with_nav else None
         self.opened = []; self.callbacks = {}; self.dialog_stack = []
-        self._pending_close = []; self.service_list_opened = 0
+        self._pending_close = []; self.service_list_opened = 0; self.movie_selection_opened = 0
     def _push(self, inst):
         if self.dialog_stack: self.dialog_stack[-1].execEnd()
         self.dialog_stack.append(inst); inst.execBegin(); return inst
@@ -236,7 +255,11 @@ class Session:
         inst = cls(self, *args, **kwargs); self.opened.append(inst)
         return self._push(inst)
     def openWithCallback(self, callback, cls, *args, **kwargs):
-        inst = cls(self, *args, **kwargs); self.opened.append(inst)
+        # بعض صور OpenATV لا تقبل kwargs هنا؛ تمريرها كان يُسقط
+        # فتح ChannelPlayerScreen لـMoviePlayer القياسي على الجهاز
+        if kwargs:
+            raise TypeError("openWithCallback() got unexpected keyword arguments")
+        inst = cls(self, *args); self.opened.append(inst)
         self.callbacks[id(inst)] = callback; return self._push(inst)
     def _movieplayer_closed(self, player):
         cb = self.callbacks.pop(id(player), None)
@@ -310,6 +333,7 @@ _PLAYER_KEYS = {
     "channelup": ["switchChannelUp", "zapUp"], "channeldown": ["switchChannelDown", "zapDown"],
     "ok": ["ok"], "info": ["info"], "cancel": ["cancel"],
     "left": ["left"], "right": ["right"],
+    "movie": ["showMovies", "showMovieSelection"],
 }
 def press_player(player, key):
     # محاكاة eActionMap: الخريطة المفعّلة ذات الأولوية الأقل تفوز
@@ -715,6 +739,76 @@ def sc_deferred_close_and_execbegin():
     check(portal.closed_count == 1 and session.dialog_stack == [], "final exit after deferred close")
 
 
+def sc_device_list_and_player():
+    # عطل الجهاز 1.2.0 كاملاً: MenuList لا يتحرك، وopenWithCallback
+    # يرفض kwargs، وMoviePlayer القياسي يفتح Movie Selection.
+    MenuList.broken = True
+    try:
+        session = Session(); storage = Storage(DATA)
+        portal = session.open(PortalScreen, data_dir=DATA, storage=storage,
+                              sources=[Source(name="A", type=SourceType.M3U, url="http://h/a.m3u", id="a"),
+                                       Source(name="B", type=SourceType.M3U, url="http://h/b.m3u", id="b")],
+                              executor=SYNC)
+        press(portal, "down")
+        check(portal.selected_index == 1, "portal own index moves")
+        check(portal.current_source().name == "B", "portal current is second")
+        check(portal["list"].getCurrentIndex() == 0, "broken MenuList still reports 0")
+        press(portal, "up")
+        check(portal.current_source().name == "A", "portal back to first")
+
+        media = session.open(MediaScreen, items=_three_channels(), storage=storage, executor=SYNC)
+        press(media, "down"); press(media, "down")
+        check(media.selected_index == 2, "media own index 2")
+        check(media.current_item().name == "Channel 3", "current is third not first")
+        check(media["list"].index == 2, "visual selection synced to 2")
+        check(media["list"].getCurrentIndex() == 0, "broken MenuList reports 0")
+        media.refresh(); media.refresh()
+        check(media.selected_index == 2 and media.current_item().name == "Channel 3",
+              "refresh does not reset cursor")
+        press(media, "up")
+        check(media.current_item().name == "Channel 2", "up to second")
+        press(media, "right")  # صفحة لأسفل مع تقييد بالحد
+        check(media.selected_index == 2, "page down clamped")
+        press(media, "left")
+        check(media.selected_index == 0, "page up clamped")
+        press(media, "down")
+        # OK يفتح العنصر المحدد فعلياً (الثاني) ومشغّلنا الخاص موضعياً
+        press(media, "ok")
+        check(len(MoviePlayer.instances) == 1, "player opened despite kwargs rejection")
+        player = MoviePlayer.instances[0]
+        check(type(player).__name__ == "ChannelPlayerScreen",
+              "custom player not standard fallback: %s" % type(player))
+        check(str(session.nav.current).endswith("/2.ts:Channel 2"), "playing selected ch2")
+        check("ChannelPlayerScreen opened" in open(LOG).read(), "opened player logged")
+        press_player(player, "up")
+        check(player.playlist_index == 2, "zap up to ch3")
+        check(session.movie_selection_opened == 0, "no Movie Selection on zap up")
+        check(session.service_list_opened == 0, "no service list on zap up")
+        press_player(player, "movie")
+        check(session.movie_selection_opened == 0, "movie key shows infobar only")
+        press_player(player, "down")
+        check(player.playlist_index == 1 and session.movie_selection_opened == 0, "zap down")
+        press_player(player, "cancel")
+        check(player.closed_count == 1, "player closed")
+        check(media.selected_index == 1 and media.current_item().name == "Channel 2",
+              "list synced after player return")
+        # تغيير التبويب/التصنيف يعيد المؤشر لصفر عمداً فقط
+        press(media, "down")
+        check(media.selected_index == 2, "down again")
+        media.key_green(); fire_timers()  # Movies فارغ
+        check(media.selected_index == 0, "tab change resets selection")
+        media.key_green(); media.key_green(); fire_timers()  # عودة Live
+        press(media, "down")
+        media.key_yellow(); fire_timers()  # تصنيف News
+        check(media.selected_index == 0, "category change resets selection")
+        press(media, "cancel")
+        check(media.closed_count == 1, "media closed")
+        press(portal, "cancel")
+        check(portal.closed_count == 1 and session.dialog_stack == [], "final exit")
+    finally:
+        MenuList.broken = False
+
+
 SCENARIOS = {
     "screens_all_buttons": sc_screens_all_buttons,
     "m3u_movieplayer": sc_m3u_movieplayer,
@@ -730,6 +824,7 @@ SCENARIOS = {
     "player_zap_and_exit_chain": sc_player_zap_and_exit_chain,
     "player_zap_slow_and_failure": sc_player_zap_slow_and_failure,
     "deferred_close_and_execbegin": sc_deferred_close_and_execbegin,
+    "device_list_and_player": sc_device_list_and_player,
 }
 SCENARIOS[scenario]()
 print("SIMULATION_OK", scenario)
@@ -788,6 +883,9 @@ class TestEnigma2Simulation(unittest.TestCase):
 
     def test_background_callback_only_on_ui_thread(self):
         self.run_scenario("ui_thread_delivery")
+
+    def test_device_broken_list_and_movie_selection(self):
+        self.run_scenario("device_list_and_player")
 
 
 if __name__ == "__main__":

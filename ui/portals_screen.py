@@ -230,6 +230,7 @@ class PortalScreen(SafeScreen):
     # ------------------------------------------------------------------
     def set_search(self, text: str) -> Dict[str, Any]:
         self.search_text = (text or "").strip()
+        self.reset_selection()
         self.refresh()
         return self.model
 
@@ -316,25 +317,13 @@ class PortalScreen(SafeScreen):
         return bool(self.storage.toggle_favorite(fav))
 
     def current_source(self) -> Optional[Source]:
+        """المصدر المحدد بفهرسنا الخاص أولاً لا تحديد MenuList الداخلي."""
         try:
             visible = self.visible_sources()
             if not visible:
                 return None
-            index = 0
-            if getattr(self, "_enigma", False):
-                try:
-                    lst = self["list"]  # type: ignore[index]
-                    get_index = getattr(lst, "getCurrentIndex", None)
-                    if callable(get_index):
-                        index = int(get_index())
-                    elif callable(getattr(lst, "getSelectionIndex", None)):
-                        index = int(lst.getSelectionIndex())
-                except Exception as exc:  # noqa: BLE001
-                    log_exception("PortalScreen.current_source index", exc)
-                    index = 0
-            if 0 <= index < len(visible):
-                return visible[index]
-            return visible[0]
+            index = max(0, min(self.selected_index, len(visible) - 1))
+            return visible[index]
         except Exception as exc:  # noqa: BLE001
             log_exception("PortalScreen.current_source", exc)
             return None

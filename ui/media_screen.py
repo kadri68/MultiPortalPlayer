@@ -267,6 +267,7 @@ class MediaScreen(SafeScreen):
     # ------------------------------------------------------------------
     def set_items_source(self, items: List[MediaItem]) -> None:
         self.all_items = list(items)
+        self.reset_selection()
         self._invalidate_items_cache()
         self._tab_items.clear()
         self._loaded_tabs.clear()
@@ -278,6 +279,7 @@ class MediaScreen(SafeScreen):
         if tab not in _TABS or self.is_closed:
             return
         self.active_tab = tab
+        self.reset_selection()
         self._invalidate_items_cache()
         self._episodes = None
         self._episodes_series = None
@@ -289,6 +291,7 @@ class MediaScreen(SafeScreen):
 
     def set_filter(self, text: str) -> None:
         self.filter_text = text or ""
+        self.reset_selection()
         self._invalidate_items_cache()
         self.refresh()
 
@@ -341,6 +344,7 @@ class MediaScreen(SafeScreen):
         total = len(categories) + 1
         index = (self._category_index.get(self.active_tab, 0) + 1) % total
         self._category_index[self.active_tab] = index
+        self.reset_selection()
         self._invalidate_items_cache()
         category = self.current_category()
         self.status = "التصنيف: %s" % (getattr(category, "name", "") if category else "الكل")
@@ -483,22 +487,17 @@ class MediaScreen(SafeScreen):
     # العنصر الحالي / المفضلة
     # ------------------------------------------------------------------
     def current_item(self) -> Optional[MediaItem]:
+        """العنصر المحدد بفهرسنا الخاص أولاً لا تحديد MenuList الداخلي.
+
+        على الجهاز قد يعيد getCurrentIndex صفراً دائماً فلا يُدخل إلا
+        العنصر الأول؛ فهرسنا (_selected_index) هو المرجع.
+        """
         try:
             visible = self.visible_items()
             if not visible:
                 return None
-            index = 0
-            if getattr(self, "_enigma", False):
-                try:
-                    get_index = getattr(self["list"], "getCurrentIndex", None)  # type: ignore[index]
-                    if callable(get_index):
-                        index = int(get_index())
-                except Exception as exc:  # noqa: BLE001
-                    log_exception("MediaScreen.current_item index", exc)
-                    index = 0
-            if 0 <= index < len(visible):
-                return visible[index]
-            return visible[0]
+            index = max(0, min(self.selected_index, len(visible) - 1))
+            return visible[index]
         except Exception as exc:  # noqa: BLE001
             log_exception("MediaScreen.current_item", exc)
             return None
@@ -607,6 +606,7 @@ class MediaScreen(SafeScreen):
                 self.status = ""
                 self._episodes = list(result)
                 self._episodes_series = item
+                self.reset_selection()
             self._invalidate_items_cache()
             self.refresh()
 
@@ -769,14 +769,18 @@ class MediaScreen(SafeScreen):
             try:
                 self._player_active = True
                 note_playback_started(session, previous, ref, managed_by_movieplayer=True)
+                # موضعياً فقط: openWithCallback في بعض صور OpenATV لا
+                # يقبل kwargs فيرمي TypeError ويسقط لـMoviePlayer القياسي
+                # الذي يفتح Movie Selection عند up/down.
                 open_with_callback(
                     self._on_movieplayer_closed, player_cls, ref,
-                    playlist_items=list(self._playlist_snapshot),
-                    playlist_index=self._playlist_index,
-                    zap_resolver=self._zap_resolve_async,
-                    on_index_changed=self._on_player_index_changed,
-                    on_save_resume=self._save_resume_position)
+                    list(self._playlist_snapshot),
+                    self._playlist_index,
+                    self._zap_resolve_async,
+                    self._on_player_index_changed,
+                    self._save_resume_position)
                 playback.extra["player"] = "channelplayer"
+                append_log("playback.player", "ChannelPlayerScreen opened")
                 append_log("playback.start", "ChannelPlayer %s" % playback.name)
                 if position > 0:
                     self._schedule_seek(position)
@@ -799,6 +803,7 @@ class MediaScreen(SafeScreen):
                 note_playback_started(session, previous, ref, managed_by_movieplayer=True)
                 open_with_callback(self._on_movieplayer_closed, movie_player, ref)
                 playback.extra["player"] = "movieplayer"
+                append_log("playback.player", "MoviePlayer (standard) opened")
                 append_log("playback.start", "MoviePlayer %s" % playback.name)
                 if position > 0:
                     self._schedule_seek(position)
@@ -816,6 +821,7 @@ class MediaScreen(SafeScreen):
             self.error = redact_text(str(exc))
             return False
         self._fallback_playing = True
+        append_log("playback.player", "playService fallback opened")
         note_playback_started(session, previous, ref, managed_by_movieplayer=False)
         playback.extra["player"] = "playservice-fallback"
         hide = getattr(self, "hide", None)
@@ -860,28 +866,8 @@ class MediaScreen(SafeScreen):
         self._sync_list_selection(int(index))
 
     def _sync_list_selection(self, index: int) -> None:
-        """نقل تحديد MenuList فعلياً حتى يرجع المستخدم لنفس القناة."""
-        if not getattr(self, "_enigma", False):
-            return
-        try:
-            lst = self["list"]  # type: ignore[index]
-        except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
-            return
-        for name in ("moveToIndex", "setCurrentIndex", "moveSelectionTo"):
-            fn = getattr(lst, name, None)
-            if callable(fn):
-                try:
-                    fn(int(index))
-                    return
-                except Exception as exc:  # noqa: BLE001 - جرّب التالي
-                    log_exception("MediaScreen sync selection %s" % name, exc)
-        instance = getattr(lst, "instance", None)
-        fn = getattr(instance, "moveSelectionTo", None) if instance is not None else None
-        if callable(fn):
-            try:
-                fn(int(index))
-            except Exception as exc:  # noqa: BLE001
-                log_exception("MediaScreen sync selection instance", exc)
+        """مزامنة فهرسنا والتحديد البصري مع قناة المشغّل الحالية."""
+        self.select_index(int(index))
 
     def _stop_seek_timer(self) -> None:
         # إبطال أي seek مجدول (مؤقّت أو قائمة UI) بجيل جديد
@@ -908,8 +894,9 @@ class MediaScreen(SafeScreen):
                 log_exception("MediaScreen restore previous service", exc)
         if not self.is_closed:
             self.status = ""
-            self._sync_list_selection(self._playlist_index)
+            self._selected_index = int(self._playlist_index)
             self.refresh()
+            self._sync_list_selection(self._playlist_index)
 
     def _stop_fallback_playback(self) -> bool:
         """EXIT أثناء سقوط playService: إيقاف/استعادة وإظهار القائمة."""
@@ -1041,6 +1028,7 @@ class MediaScreen(SafeScreen):
             self._episodes = None
             self._episodes_series = None
             self.status = ""
+            self.reset_selection()
             self._invalidate_items_cache()
             self.refresh()
             return self.model

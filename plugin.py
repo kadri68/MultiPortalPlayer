@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover
     from redact import redact_text  # type: ignore
     from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"

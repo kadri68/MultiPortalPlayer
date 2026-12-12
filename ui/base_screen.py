@@ -125,6 +125,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self.session = session
         self.title_text = kwargs.pop("title", "")
         self._list_rows: List[Any] = []
+        # فهرس تحديد خاص بنا: على الجهاز قد لا يتحرك تحديد MenuList
+        # الداخلي (up/down بلا أثر وgetCurrentIndex يعيد 0)، فيبقى
+        # المؤشر على العنصر الأول وحده القابل للدخول. لا نعتمد عليه.
+        self._selected_index = 0
         self.model: Dict[str, Any] = {}
         self._background_threads: List[threading.Thread] = []
         self._ui_timers: List[Any] = []
@@ -263,8 +267,11 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         try:
             # Cache: نفس قائمة الصفوف (قائمة كبيرة) لا تُعاد صياغتها/رسمها
             if items is getattr(self, "_last_items_source", None) and getattr(self, "_last_rendered", None) is not None:
+                SafeScreen._clamp_selected_index(self)
+                SafeScreen._sync_visual_selection(self)
                 return None
             self._list_rows = list(items)
+            SafeScreen._clamp_selected_index(self)
             # MenuList/eListboxPythonStringContent يتوقع قائمة tuples؛
             # تمرير strings خام قد ينهار في طبقة C++ على بعض الصور.
             rendered = [(_item_text(item),) for item in self._list_rows]
@@ -289,10 +296,64 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                         invalidate = getattr(lst, "invalidate", None)
                         if callable(invalidate):          # `MenuList` لا يملك invalidate؛ لا استدعاء غير آمن
                             _try(invalidate)
+                # setList يعيد التحديد البصري للأول على الجهاز؛ أعده لفهرسنا
+                SafeScreen._sync_visual_selection(self)
         except Exception as exc:  # noqa: BLE001
             log_exception("set_items", exc)
             # لا ندع خطأ list إسقاط enigma2؛ `_try` يحمي الاستدعاءات الداخلية
             return None
+
+
+    # ------------------------------------------------------------------
+    # فهرس التحديد الخاص (لا يعتمد على تحديد MenuList الداخلي)
+    # ------------------------------------------------------------------
+    @property
+    def selected_index(self) -> int:
+        return int(getattr(self, "_selected_index", 0) or 0)
+
+    def _clamp_selected_index(self) -> int:
+        rows = getattr(self, "_list_rows", []) or []
+        index = int(getattr(self, "_selected_index", 0) or 0)
+        index = max(0, min(index, len(rows) - 1)) if rows else 0
+        self._selected_index = index
+        return index
+
+    def select_index(self, index: int) -> int:
+        """تعيين فهرس التحديد ومزامنة التحديد البصري معه."""
+        self._selected_index = int(index or 0)
+        self._clamp_selected_index()
+        self._sync_visual_selection()
+        return self._selected_index
+
+    def reset_selection(self) -> None:
+        """إعادة المؤشر للأول عمداً (تبويب/تصنيف/حلقات/بحث جديد)."""
+        self._selected_index = 0
+        self._sync_visual_selection()
+
+    def _sync_visual_selection(self) -> None:
+        """نقل تحديد MenuList البصري لفهرسنا، بحماية كاملة."""
+        if not ENIGMA2_AVAILABLE or _screen_gone(self):
+            return
+        try:
+            lst = self["list"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
+            return
+        index = self.selected_index
+        for name in ("moveToIndex", "setCurrentIndex", "moveSelectionTo"):
+            fn = getattr(lst, name, None)
+            if callable(fn):
+                try:
+                    fn(index)
+                    return
+                except Exception as exc:  # noqa: BLE001 - جرّب التالي
+                    log_exception("SafeScreen sync selection %s" % name, exc)
+        instance = getattr(lst, "instance", None)
+        fn = getattr(instance, "moveSelectionTo", None) if instance is not None else None
+        if callable(fn):
+            try:
+                fn(index)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("SafeScreen sync selection instance", exc)
 
     # ------------------------------------------------------------------
     def key_ok(self) -> Any:
@@ -512,18 +573,37 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         return self._key_direction("right")
 
     def _key_direction(self, direction: str) -> Any:
+        """تنقّل بفهرسنا الخاص؛ MenuList البصري يُزامَن ولا يُعتمد عليه.
+
+        على الجهاز قد تكون up/down في MenuList بلا أثر فيبقى المؤشر
+        على الأول. هنا up/down خطوة، وleft/right صفحة (10)، بلا التفاف.
+        """
         try:
             handler = getattr(self, "handle_" + direction, None)
             if callable(handler):
                 return handler()
+            rows = getattr(self, "_list_rows", []) or []
+            if not rows:
+                return None
+            step = {"up": -1, "down": 1, "left": -10, "right": 10}.get(direction, 0)
+            if not step:
+                return None
+            # محاولة تحريك MenuList نفسه أيضاً (قد يعمل على بعض الصور)،
+            # ثم فرض فهرسنا بصرياً حتى لا يختلفا.
             try:
                 lst = self["list"]  # type: ignore[index]
-            except Exception as exc:  # noqa: BLE001 - خارج Enigma2 لا مكوّن قائمة
-                log_exception("_key_direction list component", exc)
+            except Exception:  # noqa: BLE001 - خارج Enigma2 لا مكوّن قائمة
                 lst = None
             method = getattr(lst, direction, None) if lst is not None else None
+            if not callable(method) and direction in ("left", "right"):
+                method = getattr(lst, "pageUp" if direction == "left" else "pageDown", None) \
+                    if lst is not None else None
             if callable(method):
-                return method()
+                try:
+                    method()
+                except Exception as exc:  # noqa: BLE001 - فهرسنا هو المرجع
+                    log_exception("_key_direction list %s" % direction, exc)
+            return self.select_index(self.selected_index + step)
         except Exception as exc:  # noqa: BLE001
             log_exception("key_%s:%s" % (direction, self.__class__.__name__), exc)
         return None
@@ -781,13 +861,17 @@ def _install_action_map(screen: Any) -> None:
 
     keys = ("ok", "cancel", "red", "green", "yellow", "blue", "up", "down", "left", "right", "menu", "info")
     actions = {key: (lambda key=key: _dispatch_key(screen, key)) for key in keys}
+    # أفعال ListboxActions الحقيقية للتنقّل في القائمة
+    actions["pageUp"] = lambda: _dispatch_key(screen, "left")
+    actions["pageDown"] = lambda: _dispatch_key(screen, "right")
     try:
         action_map = ActionMap(
-            ["OkCancelActions", "DirectionActions", "ColorActions", "MenuActions", "InfoActions"],
+            ["OkCancelActions", "DirectionActions", "ListboxActions",
+             "ColorActions", "MenuActions", "InfoActions"],
             actions,
-            # prio=0 قياسي لشاشات الإضافات؛ يُعطَّل الخريطة عند الإغلاق
-            # فلا تحجب أزرار النظام بعد الخروج من الإضافة.
-            prio=0,
+            # أولوية سالبة حتى لا تسرق خرائط InfoBar/العامة up/down
+            # من قائمتنا؛ تُعطَّل الخريطة عند الإغلاق فلا تحجب النظام.
+            prio=-5,
         )
         screen["actions"] = action_map
     except Exception as exc:  # noqa: BLE001
