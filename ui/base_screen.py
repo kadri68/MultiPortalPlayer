@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # package
     from .crash_logger import append_log, log_exception
@@ -123,10 +124,16 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
     def __init__(self, session: Any = None, *args: Any, **kwargs: Any) -> None:
         self.session = session
         self.title_text = kwargs.pop("title", "")
-        self.items: List[Any] = []
+        self._list_rows: List[Any] = []
         self.model: Dict[str, Any] = {}
         self._background_threads: List[threading.Thread] = []
         self._ui_timers: List[Any] = []
+        self._timer_callbacks: List[Tuple[Any, Callable[[], None]]] = []
+        # قائمة تسليم لخيط الواجهة: (وقت الاستحقاق monotonic, callback)
+        self._ui_queue: List[Tuple[float, Callable[[], None]]] = []
+        self._ui_queue_lock = threading.Lock()
+        self._draining_ui_queue = False
+        self._poll_timer: Any = None
         self._closed = False
         self._closing = False
         self._background_generation = 0
@@ -141,6 +148,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 raise
         _install_action_map(self)
         self._apply_skin()
+        # مؤقّت polling يُنشأ هنا على خيط الواجهة (إنشاء الشاشة) ليفرّغ
+        # قائمة التسليم إن فشل ربط مؤقّت تسليم لاحق من خيط خلفية.
+        self._start_poll_timer()
 
     # ------------------------------------------------------------------
     def _apply_skin(self) -> None:
@@ -188,6 +198,60 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
     def is_closed(self) -> bool:
         return bool(getattr(self, "_closed", False) or getattr(self, "_closing", False))
 
+    # ------------------------------------------------------------------
+    # تسليم آمن لخيط الواجهة (queue + polling timer)
+    # ------------------------------------------------------------------
+    def _start_poll_timer(self) -> None:
+        if not ENIGMA2_AVAILABLE or self._poll_timer is not None:
+            return
+        try:
+            from enigma import eTimer  # type: ignore
+            timer = eTimer()
+            if not _connect_timer(timer, self.drain_ui_queue):
+                log_exception("SafeScreen poll timer connect",
+                              RuntimeError("eTimer has no usable callback API"))
+                return
+            _register_timer(self, timer, self.drain_ui_queue)
+            self._poll_timer = timer
+            try:
+                timer.start(100, False)
+            except TypeError:
+                timer.start(100)
+        except Exception as exc:  # noqa: BLE001 - القائمة تُفرَّغ عند المفاتيح
+            log_exception("SafeScreen poll timer", exc)
+            self._poll_timer = None
+
+    def enqueue_ui(self, fn: Callable[[], None], delay_ms: float = 0) -> None:
+        """وضع callback في قائمة خيط الواجهة (آمن من أي خيط)."""
+        if _screen_gone(self):
+            return
+        due = time.monotonic() + max(0.0, float(delay_ms)) / 1000.0
+        with self._ui_queue_lock:
+            self._ui_queue.append((due, fn))
+
+    def drain_ui_queue(self) -> None:
+        """تنفيذ callbacks المستحقة؛ يُستدعى على خيط الواجهة فقط."""
+        if _screen_gone(self) or getattr(self, "_draining_ui_queue", False):
+            return
+        self._draining_ui_queue = True
+        try:
+            while not _screen_gone(self):
+                now = time.monotonic()
+                with self._ui_queue_lock:
+                    due = [entry for entry in self._ui_queue if entry[0] <= now]
+                    if not due:
+                        return
+                    self._ui_queue = [e for e in self._ui_queue if e[0] > now]
+                for _due, fn in due:
+                    if _screen_gone(self):
+                        return
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001
+                        log_exception("drain_ui_queue:%s" % self.__class__.__name__, exc)
+        finally:
+            self._draining_ui_queue = False
+
     def set_title(self, title: str) -> None:
         self.title_text = title
         if ENIGMA2_AVAILABLE and not self.is_closed:
@@ -200,10 +264,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             # Cache: نفس قائمة الصفوف (قائمة كبيرة) لا تُعاد صياغتها/رسمها
             if items is getattr(self, "_last_items_source", None) and getattr(self, "_last_rendered", None) is not None:
                 return None
-            self.items = list(items)
+            self._list_rows = list(items)
             # MenuList/eListboxPythonStringContent يتوقع قائمة tuples؛
             # تمرير strings خام قد ينهار في طبقة C++ على بعض الصور.
-            rendered = [(_item_text(item),) for item in self.items]
+            rendered = [(_item_text(item),) for item in self._list_rows]
             self._last_items_source = items
             self._last_rendered = rendered
             if ENIGMA2_AVAILABLE:
@@ -254,7 +318,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             return None
         self._closing = True
         self._background_generation = getattr(self, "_background_generation", 0) + 1
+        with self._ui_queue_lock:
+            self._ui_queue = []
         self._stop_ui_timers()
+        self._poll_timer = None
         self._disable_action_map()
         try:
             hook = getattr(self, "_on_close", None)
@@ -270,6 +337,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         except Exception:
             self._closing = False
             self._closed = False
+            self._start_poll_timer()  # الشاشة ما زالت حية؛ استعد التفريغ
             raise
         self._closed = True
         self._closing = False
@@ -278,7 +346,11 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def _stop_ui_timers(self) -> None:
         timers = list(getattr(self, "_ui_timers", []) or [])
+        callbacks = list(getattr(self, "_timer_callbacks", []) or [])
         self._ui_timers = []
+        self._timer_callbacks = []
+        for timer, fn in callbacks:
+            _disconnect_timer(timer, fn)
         for timer in timers:
             stop = getattr(timer, "stop", None)
             if callable(stop):
@@ -454,42 +526,124 @@ def _screen_gone(screen: Any) -> bool:
     return bool(getattr(screen, "_closed", False) or getattr(screen, "_closing", False))
 
 
-def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
-    """تسليم callback إلى خيط واجهة Enigma2 عبر eTimer إن توفر.
+def _connect_timer(timer: Any, fn: Callable[[], None]) -> bool:
+    """ربط callback بمؤقّت Enigma2 بالـAPI الحقيقية.
 
-    المؤقّت مسجّل في الشاشة ليُوقف عند إغلاقها، والتسليم نفسه يفحص
-    الإغلاق مرة أخرى قبل التنفيذ.
+    على OpenATV الحقيقي `eTimer` لا يملك `timeout.connect` إطلاقاً
+    (AttributeError مؤكد من سجل الجهاز)؛ الـAPI هي `timer.callback`
+    قائمة تُضاف إليها الدالة. الترتيب: callback list، ثم
+    `timeout.get()` list، ثم `timeout.connect` ملاذاً أخيراً فقط إن
+    وُجدت فعلاً.
+    """
+    callback = getattr(timer, "callback", None)
+    append = getattr(callback, "append", None)
+    if callable(append):
+        try:
+            append(fn)
+            return True
+        except Exception as exc:  # noqa: BLE001 - جرّب البديل التالي
+            append_log("timer connect callback", repr(exc))
+    timeout = getattr(timer, "timeout", None)
+    getter = getattr(timeout, "get", None)
+    if callable(getter):
+        try:
+            lst = getter()
+            append = getattr(lst, "append", None)
+            if callable(append):
+                append(fn)
+                return True
+        except Exception as exc:  # noqa: BLE001 - جرّب البديل التالي
+            append_log("timer connect timeout.get", repr(exc))
+    connect = getattr(timeout, "connect", None)
+    if callable(connect):
+        try:
+            connect(fn)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            append_log("timer connect timeout.connect", repr(exc))
+    return False
+
+
+def _disconnect_timer(timer: Any, fn: Callable[[], None]) -> None:
+    """فصل callback من مؤقّت قبل إيقافه حتى لا يلمس شاشة ميتة."""
+    for lst in (getattr(timer, "callback", None),):
+        remove = getattr(lst, "remove", None)
+        if callable(remove):
+            try:
+                remove(fn)
+            except Exception as exc:  # noqa: BLE001 - غير موجود أصلاً
+                append_log("timer disconnect callback", repr(exc))
+    timeout = getattr(timer, "timeout", None)
+    getter = getattr(timeout, "get", None)
+    if callable(getter):
+        try:
+            lst = getter()
+            remove = getattr(lst, "remove", None)
+            if callable(remove):
+                remove(fn)
+        except Exception as exc:  # noqa: BLE001
+            append_log("timer disconnect timeout.get", repr(exc))
+
+
+def _register_timer(screen: Any, timer: Any, fn: Callable[[], None]) -> None:
+    timers = getattr(screen, "_ui_timers", None)
+    if isinstance(timers, list) and timer not in timers:
+        timers.append(timer)  # منع جمع القمامة + إيقاف عند الإغلاق
+    callbacks = getattr(screen, "_timer_callbacks", None)
+    if isinstance(callbacks, list):
+        callbacks.append((timer, fn))
+
+
+def _unregister_timer(screen: Any, timer: Any) -> None:
+    timers = getattr(screen, "_ui_timers", None)
+    if isinstance(timers, list) and timer in timers:
+        timers.remove(timer)
+    callbacks = getattr(screen, "_timer_callbacks", None)
+    if isinstance(callbacks, list):
+        screen._timer_callbacks = [(t, f) for (t, f) in callbacks if t is not timer]
+
+
+def _deliver_after(screen: Any, delay_ms: float,
+                   deliver: Callable[[], None]) -> bool:
+    """تسليم callback لخيط الواجهة بعد مهلة، بلا لمس UI من خيط عامل.
+
+    عند توفر enigma لا يُسلَّم أبداً مباشرة من خيط الخلفية: مؤقّت
+    single-shot، وإن فشل ربطه/إنشاؤه تُوضَع في قائمة الشاشة التي
+    يفرّغها مؤقّت polling المنشأ على خيط الواجهة (أو معالج مفتاح تالٍ).
+    يعيد False فقط خارج Enigma2 حيث التسليم المباشر آمن للاختبارات.
     """
     if _screen_gone(screen):
         return True  # مُهمل عمداً؛ لا مؤقّت جديد لشاشة ميتة
-    try:
-        from enigma import eTimer  # type: ignore
-    except Exception as exc:  # noqa: BLE001
-        if ENIGMA2_AVAILABLE:
-            log_exception("eTimer import", exc)
+    if not ENIGMA2_AVAILABLE:
         return False
     try:
+        from enigma import eTimer  # type: ignore
         timer = eTimer()
 
         def _fire() -> None:
-            timers = getattr(screen, "_ui_timers", None)
-            if isinstance(timers, list) and timer in timers:
-                timers.remove(timer)
+            _unregister_timer(screen, timer)
             if not _screen_gone(screen):
                 deliver()
 
-        timer.timeout.connect(_fire)
-        timers = getattr(screen, "_ui_timers", None)
-        if isinstance(timers, list):
-            timers.append(timer)  # منع جمع القمامة قبل الإطلاق
+        if not _connect_timer(timer, _fire):
+            raise RuntimeError("eTimer has no usable callback API")
+        _register_timer(screen, timer, _fire)
         try:
-            timer.start(0, True)  # single-shot
+            timer.start(int(delay_ms), True)  # single-shot
         except TypeError:
-            timer.start(0)
+            timer.start(int(delay_ms))
         return True
     except Exception as exc:  # noqa: BLE001
-        log_exception("eTimer deliver", exc)
-        return False
+        log_exception("eTimer deliver (queued for UI thread)", exc)
+        enqueue = getattr(screen, "enqueue_ui", None)
+        if callable(enqueue):
+            enqueue(deliver, delay_ms)
+        return True  # لا تسليم مباشر من خيط الخلفية أبداً مع enigma
+
+
+def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
+    """تسليم callback إلى خيط واجهة Enigma2 فوراً (مهلة صفر)."""
+    return _deliver_after(screen, 0, deliver)
 
 
 def run_background(screen: Any, work: Callable[[], Any],
@@ -537,6 +691,12 @@ def run_background(screen: Any, work: Callable[[], Any],
 
 def _dispatch_key(screen: Any, key: str) -> Any:
     """توجيه زر لمعالجه؛ بلا تسجيل لكل ضغطة، ولا شيء بعد الإغلاق."""
+    if _screen_gone(screen):
+        return None
+    # معالج المفتاح يعمل على خيط الواجهة: فرّغ أي تسليم معلّق أولاً
+    drain = getattr(screen, "drain_ui_queue", None)
+    if callable(drain):
+        drain()
     if _screen_gone(screen):
         return None
     handler = getattr(screen, "key_" + key, None)
@@ -686,4 +846,6 @@ def _ensure_components(screen: Any, xml: str) -> str:
 
 __all__ = ["SafeScreen", "ENIGMA2_AVAILABLE", "_set_component_text",
            "run_background", "show_message", "note_playback_started",
-           "note_playback_stopped", "playback_state", "stop_unmanaged_playback"]
+           "note_playback_stopped", "playback_state", "stop_unmanaged_playback",
+           "_connect_timer", "_disconnect_timer", "_register_timer",
+           "_unregister_timer", "_deliver_after", "_deliver_on_ui_thread"]

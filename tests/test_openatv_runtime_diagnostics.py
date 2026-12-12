@@ -211,7 +211,7 @@ class TestNoSilentlySwallowedExceptions(unittest.TestCase):
 
 class TestVersion(unittest.TestCase):
     def test_version_1_1_0(self):
-        self.assertEqual(plugin.__version__, "1.1.1")
+        self.assertEqual(plugin.__version__, "1.1.2")
 
 
 if __name__ == "__main__":

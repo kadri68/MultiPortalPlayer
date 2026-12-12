@@ -28,11 +28,6 @@ os.environ["MULTIPORTALPLAYER_ERROR_LOG"] = LOG
 SECRET = "sim-secret-123"
 
 # ---------------- وحدات Enigma2 الوهمية ----------------
-class Signal:
-    def __init__(self): self.callbacks = []
-    def connect(self, fn): self.callbacks.append(fn)
-    def emit(self):
-        for fn in list(self.callbacks): fn()
 
 class eServiceReference:
     def __init__(self, value=""): self.value = str(value)
@@ -41,10 +36,15 @@ class eServiceReference:
     def getPath(self): return self.value
     def valid(self): return self.value.startswith(("4097:", "5001:", "5002:", "1:"))
 
+class _TimeoutNoConnect:
+    # OpenATV الحقيقي: eTimer.timeout لا يملك connect إطلاقاً
+    pass
+
 class eTimer:
     instances = []
     def __init__(self):
-        self.timeout = Signal(); self.stopped = False; self.started = []
+        self.callback = []; self.timeout = _TimeoutNoConnect()
+        self.stopped = False; self.started = []
         eTimer.instances.append(self)
     def start(self, ms, single=False):
         self.started.append((ms, single)); self.single = single; self.stopped = False
@@ -52,16 +52,40 @@ class eTimer:
     def fire(self):
         if not self.stopped:
             if getattr(self, "single", False): self.stopped = True  # single-shot حقيقي
-            self.timeout.emit()
+            for fn in list(self.callback): fn()
 
 def fire_timers():
     for t in list(eTimer.instances): t.fire()
 
 class Screen(dict):
+    # Enigma2 الحقيقي: Screen ترث dict، وdeleteGUIScreen يستدعي
+    # self.items() — أي خاصية items قائمة تظلّلها وتُسقط الخروج
+    # بـTypeError: 'list' object is not callable (مؤكد من سجل الجهاز).
     def __init__(self, session=None, *args, **kwargs):
         dict.__init__(self)
-        self.session = session; self.closed_count = 0; self.hidden = False; self.title = ""
-    def close(self, *retval): self.closed_count += 1
+        self.session = session; self.closed_count = 0; self.hidden = False
+        self.title = ""; self.sources = {}; self.renderer = {}
+        self.onClose = []; self.onLayoutFinish = []
+        self.onExecBegin = []; self.onExecEnd = []
+        self.skinName = None; self.skin = None; self.skin_path = None
+        self.destroyed_components = []
+    def close(self, *retval):
+        # مسار AnimationSetup.screenDoClose -> Screen.doClose
+        self.doClose(*retval)
+    def doClose(self, *retval):
+        self.closed_count += 1
+        for fn in list(self.onClose): fn()
+        self.deleteGUIScreen()
+    def deleteGUIScreen(self):
+        for name, val in list(self.items()):
+            destroy = getattr(val, "destroy", None)
+            if callable(destroy): destroy()
+            self.destroyed_components.append(name)
+        for val in list(self.renderer.values()):
+            destroy = getattr(val, "destroy", None)
+            if callable(destroy): destroy()
+        self.renderer = {}; self.sources = {}
+        dict.clear(self)
     def hide(self): self.hidden = True
     def show(self): self.hidden = False
     def setTitle(self, title): self.title = title
@@ -69,8 +93,9 @@ class Screen(dict):
 class ActionMap:
     def __init__(self, contexts, actions, prio=0):
         self.contexts = list(contexts); self.actions = dict(actions)
-        self.prio = prio; self.enabled = True
+        self.prio = prio; self.enabled = True; self.destroyed = False
     def setEnabled(self, value): self.enabled = bool(value)
+    def destroy(self): self.destroyed = True
 
 class MenuList:
     def __init__(self, items=None):
@@ -81,14 +106,17 @@ class MenuList:
     def down(self): self.index = min(max(0, len(self.list) - 1), self.index + 1)
     def pageUp(self): self.index = max(0, self.index - 10)
     def pageDown(self): self.index = min(max(0, len(self.list) - 1), self.index + 10)
+    def destroy(self): self.destroyed = True
     # لا left/right عمداً: يجب أن يسقط الكود إلى pageUp/pageDown
 
 class Label:
-    def __init__(self, text=""): self.text = text
+    def __init__(self, text=""): self.text = text; self.destroyed = False
     def setText(self, text): self.text = text
+    def destroy(self): self.destroyed = True
 
 class Pixmap:
-    pass
+    def __init__(self): self.destroyed = False
+    def destroy(self): self.destroyed = True
 
 class MessageBox(Screen):
     TYPE_INFO = 1; TYPE_ERROR = 0
@@ -107,7 +135,7 @@ class MoviePlayer(Screen):
         if session is not None and getattr(session, "nav", None) is not None:
             session.nav.playService(serviceref)
     def close(self, *retval):
-        self.closed_count += 1
+        Screen.doClose(self, *retval)
         if self.session is not None:
             self.session._movieplayer_closed(self)
 
@@ -213,6 +241,12 @@ class FakeProvider:
                     stream_url="http://h/series/u/" + SECRET + "/71.mp4")])])
 
 def press(screen, key):
+    if "actions" not in screen:
+        # شاشة مدمّرة بعد الإغلاق (deleteGUIScreen): الريموت يذهب لغيرها؛
+        # نتحقق فقط أن handler الإغلاق نفسه idempotent بلا انهيار
+        result = getattr(screen, "key_" + key)()
+        fire_timers()
+        return result
     actions = screen["actions"]
     check("OkCancelActions" in actions.contexts, "cancel context missing")
     result = actions.actions[key]()
@@ -245,9 +279,11 @@ def sc_screens_all_buttons():
         for key in ("ok", "red", "green", "yellow", "blue", "menu", "info",
                     "up", "down", "left", "right"):
             press(scr, key)
+        actions_before = scr["actions"]
         press(scr, "cancel"); press(scr, "cancel")
         check(scr.closed_count == 1, "closed once %s" % type(scr).__name__)
-        check(not scr["actions"].enabled, "actionmap disabled after close")
+        check(not actions_before.enabled, "actionmap disabled after close")
+        check(actions_before.destroyed, "components destroyed on close")
     press(portal, "blue"); press(portal, "menu")
     for scr in (media, portal):
         press(scr, "cancel"); press(scr, "cancel")
@@ -299,11 +335,11 @@ def sc_exit_during_load():
     media = MediaScreen(session=session, source=src,
                         provider_factory=lambda s: FakeProvider(), executor=manual)
     check(media.model["loading"], "loading state")
-    before_items = list(media.items); before_model = dict(media.model)
+    before_items = list(media._list_rows); before_model = dict(media.model)
     media.key_cancel(); media.key_cancel()
     check(media.closed_count == 1, "closed during load")
     manual.run_all(); fire_timers()  # callback يصل بعد الإغلاق
-    check(media.items == before_items, "no refresh after close")
+    check(media._list_rows == before_items, "no refresh after close")
     check(media.model.get("count") == before_model.get("count"), "model untouched")
     check(not [x for x in session.opened if isinstance(x, MessageBox)], "no message after close")
     check(all(t.stopped or not t.started for t in eTimer.instances), "timers stopped")
@@ -345,7 +381,7 @@ def sc_provider_error_and_no_nav():
                         provider_factory=lambda s: FakeProvider(fail=True), executor=SYNC)
     fire_timers()
     check(media.model["error"] and SECRET not in media.model["error"], "redacted error")
-    check(SECRET not in str(media.items), "redacted items")
+    check(SECRET not in str(media._list_rows), "redacted items")
     media.key_ok()  # رسالة خطأ منقّحة
     boxes = [x for x in session.opened if isinstance(x, MessageBox)]
     check(boxes and SECRET not in boxes[-1].text, "redacted messagebox")
@@ -446,6 +482,65 @@ def sc_close_failure_retry():
     finally:
         Screen.close = real_close
 
+def sc_dict_items_regression():
+    # انحدار مؤكد من سجل الجهاز: Screen ترث dict وdeleteGUIScreen
+    # يستدعي self.items()؛ خاصية items/sources قائمة كانت تُسقط الخروج.
+    import threading as _threading
+    session = Session(); storage = Storage(DATA)
+    screens = [
+        PortalScreen(session=session, data_dir=DATA, storage=storage, sources=[]),
+        MediaScreen(session=session, items=[channel()], storage=storage, executor=SYNC),
+        SubtitlesScreen(session=session),
+        AboutScreen(session=session),
+    ]
+    for scr in screens:
+        check(callable(scr.items), "dict.items not shadowed on %s" % type(scr).__name__)
+        check(isinstance(scr.sources, dict), "Screen.sources dict intact")
+        check(not hasattr(scr, "items") or callable(scr.items), "no items attr")
+        scr.key_cancel()  # كان يرمي TypeError في deleteGUIScreen
+        check(scr.closed_count == 1, "closed %s" % type(scr).__name__)
+        check(len(scr) == 0, "components dict cleared")
+        scr.key_cancel()
+        check(scr.closed_count == 1, "second cancel safe")
+
+def sc_ui_thread_delivery():
+    # callback خلفية لا يُنفَّذ إلا على خيط الواجهة بعد إطلاق المؤقّت،
+    # ولا تسليم مباشر من خيط عامل حتى عند فشل ربط المؤقّت كلياً.
+    import threading
+    import enigma as enigma_mod
+    session = Session(); storage = Storage(DATA)
+    media = MediaScreen(session=session, items=[channel()], storage=storage)
+    main_id = threading.get_ident()
+    done = []
+    media.run_background(lambda: 42, lambda r, e: done.append((r, threading.get_ident())))
+    media.join_background(timeout=5)
+    check(done == [], "not delivered from worker thread: %r" % done)
+    fire_timers()
+    check(done == [(42, main_id)], "delivered on UI thread: %r" % done)
+    # مؤقّت مكسور كلياً (لا callback ولا timeout.get/connect):
+    class BrokenTimer:
+        instances = []
+        def __init__(self):
+            self.callback = None; self.timeout = _TimeoutNoConnect()
+            self.stopped = False; BrokenTimer.instances.append(self)
+        def start(self, ms, single=False): pass
+        def stop(self): self.stopped = True
+    real_timer = enigma_mod.eTimer
+    enigma_mod.eTimer = BrokenTimer
+    try:
+        done2 = []
+        media.run_background(lambda: 7, lambda r, e: done2.append((r, threading.get_ident())))
+        media.join_background(timeout=5)
+        check(done2 == [], "broken timer: still not delivered from worker")
+        check(len(media._ui_queue) == 1, "queued for UI thread")
+    finally:
+        enigma_mod.eTimer = real_timer
+    fire_timers()  # مؤقّت polling المنشأ على خيط الواجهة يفرّغ القائمة
+    check(done2 == [(7, main_id)], "queue drained on UI thread: %r" % done2)
+    media.key_cancel()
+    check(media.closed_count == 1, "closed after delivery test")
+
+
 SCENARIOS = {
     "screens_all_buttons": sc_screens_all_buttons,
     "m3u_movieplayer": sc_m3u_movieplayer,
@@ -456,6 +551,8 @@ SCENARIOS = {
     "log_limits": sc_log_limits,
     "large_list_cache": sc_large_list_cache,
     "close_failure_retry": sc_close_failure_retry,
+    "dict_items_regression": sc_dict_items_regression,
+    "ui_thread_delivery": sc_ui_thread_delivery,
 }
 SCENARIOS[scenario]()
 print("SIMULATION_OK", scenario)
@@ -499,6 +596,12 @@ class TestEnigma2Simulation(unittest.TestCase):
 
     def test_close_failure_retry(self):
         self.run_scenario("close_failure_retry")
+
+    def test_dict_items_not_shadowed_close_regression(self):
+        self.run_scenario("dict_items_regression")
+
+    def test_background_callback_only_on_ui_thread(self):
+        self.run_scenario("ui_thread_delivery")
 
 
 if __name__ == "__main__":

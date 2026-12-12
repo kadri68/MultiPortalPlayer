@@ -176,8 +176,8 @@ class TestOpenProviderSources(unittest.TestCase):
         self.assertFalse(media.model["loading"])
         self.assertIsNotNone(media.model["error"])
         self.assertNotIn(SECRET, media.model["error"])
-        self.assertNotIn(SECRET, str(media.items))
-        self.assertTrue(any("خطأ" in str(row) for row in media.items))
+        self.assertNotIn(SECRET, str(media._list_rows))
+        self.assertTrue(any("خطأ" in str(row) for row in media._list_rows))
 
 
 class TestTabsCategoriesEpisodes(unittest.TestCase):
@@ -303,7 +303,7 @@ class TestPortalImportAndDisplay(unittest.TestCase):
                 fh.write("name=Imported Portal, type=stalker, "
                          "portal=http://portal.example/c, mac=00:1A:79:AA:BB:CC\n")
             portal = PortalScreen(session=None, data_dir=d, storage=Storage(d))
-            names = [s.name for s in portal.sources]
+            names = [s.name for s in portal.source_list]
             self.assertIn("Imported Xtream", names)
             self.assertIn("Imported Portal", names)
             # ملف جديد ثم YELLOW يعيد الاستيراد ويعرض العدد
@@ -313,7 +313,7 @@ class TestPortalImportAndDisplay(unittest.TestCase):
             result = portal.key_yellow()
             self.assertEqual(result["imported"], 3)
             self.assertIn("3", portal.last_message)
-            self.assertIn("Second Xtream", [s.name for s in portal.sources])
+            self.assertIn("Second Xtream", [s.name for s in portal.source_list])
             self.assertNotIn(SECRET, str(portal.model))
 
     def test_yellow_creates_example_template_never_imported(self):
