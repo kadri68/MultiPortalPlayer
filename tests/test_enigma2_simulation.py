@@ -107,6 +107,28 @@ class Screen(dict):
     def show(self): self.hidden = False
     def setTitle(self, title): self.title = title
 
+class eActionMap:
+    # eActionMap الحقيقي: bindAction(context, prio, callback) باعتراض
+    # خام قبل خرائط السياقات؛ callback(key, flag) يعيد 1 handled فيتوقف
+    # التمرير، و0 يعني اتركه لغيرك. prio الأقل يُعالج أولاً.
+    _instance = None
+    def __init__(self):
+        self.bindings = []  # (context, prio, callback)
+    @classmethod
+    def getInstance(cls):
+        if cls._instance is None: cls._instance = cls()
+        return cls._instance
+    def bindAction(self, context, prio, callback):
+        self.bindings.append((context, prio, callback))
+    def unbindAction(self, context, callback):
+        self.bindings = [b for b in self.bindings
+                         if not (b[0] == context and b[2] == callback)]
+    def dispatch(self, key, flag=0):
+        for context, prio, callback in sorted(self.bindings, key=lambda b: b[1]):
+            if callback(key, flag):
+                return 1
+        return 0
+
 class ActionMap:
     def __init__(self, contexts, actions, prio=0):
         self.contexts = list(contexts); self.actions = dict(actions)
@@ -123,6 +145,13 @@ class MenuList:
     broken = False
     def __init__(self, items=None):
         self.list = list(items or []); self.index = 0; self.set_calls = 0
+        self.selection_enabled = None
+        outer = self
+        class _Instance:
+            def setSelectionEnable(self, value): outer.selection_enabled = bool(value)
+            def moveSelectionTo(self, index): outer.index = index
+        self.instance = _Instance()
+    def setSelectionEnable(self, value): self.selection_enabled = bool(value)
     def setList(self, items):
         self.list = list(items); self.set_calls += 1; self.index = 0
     def getCurrentIndex(self): return 0 if MenuList.broken else self.index
@@ -203,7 +232,7 @@ def _mod(name, **attrs):
     sys.modules[name] = m
     return m
 
-_mod("enigma", eServiceReference=eServiceReference, eTimer=eTimer)
+_mod("enigma", eServiceReference=eServiceReference, eTimer=eTimer, eActionMap=eActionMap)
 screens_pkg = _mod("Screens"); screens_pkg.__path__ = []
 _mod("Screens.Screen", Screen=Screen)
 _mod("Screens.MessageBox", MessageBox=MessageBox)
@@ -521,9 +550,14 @@ def sc_log_limits():
     media = MediaScreen(session=session, items=[channel()] * 50, executor=SYNC)
     crash_logger.append_log("test", "seed")
     size0 = os.path.getsize(LOG)
+    # 1.2.2: ضغطات الاتجاه تُسجَّل تشخيصياً (فهرس قبل/بعد فقط) لحسم
+    # عطل up/down من سجل الجهاز؛ سطر قصير لكل ضغطة والسجل محدود
+    # الحجم مع تدوير، وبلا fsync كما يتحقق أدناه.
     for _ in range(100):
         media.key_down(); media.key_up()
-    check(os.path.getsize(LOG) == size0, "no log per direction press")
+    grown = os.path.getsize(LOG) - size0
+    check(0 < grown < 100 * 2 * 120, "bounded direction log growth: %d" % grown)
+    check(open(LOG).read().count("key.direction") == 200, "each direction press logged once")
     calls = []
     real_fsync = os.fsync
     os.fsync = lambda fd: calls.append(fd)
@@ -809,6 +843,75 @@ def sc_device_list_and_player():
         MenuList.broken = False
 
 
+
+def sc_raw_direction_keys():
+    # عطل الجهاز 1.2.1: up/down لا تعمل رغم ActionMap، والنص باهت
+    # كأن القائمة غير مركّزة. الاعتراض الخام eActionMap + تفعيل
+    # التحديد صراحة، بلا ازدواج وبلا حجب أزرار النظام بعد الخروج.
+    KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT = 103, 108, 105, 106
+    KEY_CHANNELUP, KEY_CHANNELDOWN = 402, 403
+    raw = eActionMap.getInstance()
+    session = Session(); storage = Storage(DATA)
+    portal = session.open(PortalScreen, data_dir=DATA, storage=storage,
+                          sources=[Source(name="M", type=SourceType.M3U, url="http://h/l.m3u", id="m")],
+                          executor=SYNC)
+    check(len(raw.bindings) == 1, "portal raw bound once: %r" % raw.bindings)
+    media = session.open(MediaScreen, items=_three_channels(), storage=storage, executor=SYNC)
+    check(len(raw.bindings) == 1, "only foreground screen raw bound (portal execEnd unbound)")
+    check(media["list"].selection_enabled is True, "list selection explicitly enabled")
+    # ضغطة خام تحرك مرة واحدة؛ وصولها عبر ActionMap بعدها ازدواج يُمنع
+    check(raw.dispatch(KEY_DOWN, 0) == 1, "raw down handled")
+    fire_timers()
+    check(media.selected_index == 1, "raw down moved to 1")
+    press(media, "down")
+    check(media.selected_index == 1, "ActionMap duplicate suppressed, still 1")
+    check(raw.dispatch(KEY_DOWN, 1) == 1 and media.selected_index == 1, "break flag no move")
+    check(raw.dispatch(KEY_DOWN, 2) == 1, "repeat flag handled")
+    fire_timers(); check(media.selected_index == 2, "repeat moved to 2")
+    check(raw.dispatch(KEY_LEFT, 0) == 1, "raw left handled")
+    fire_timers(); check(media.selected_index == 0, "left page up clamped 0")
+    check(raw.dispatch(KEY_RIGHT, 0) == 1, "raw right handled")
+    fire_timers(); check(media.selected_index == 2, "right page down clamped 2")
+    check(raw.dispatch(999, 0) == 0, "unknown key left to system")
+    log_text = open(LOG).read()
+    check("key.direction" in log_text and "down index 0->1" in log_text,
+          "direction presses logged with before/after index")
+    # OK يفتح المحددة (الثالثة)؛ المشغّل يرتبط خاماً والقائمة تفكّ
+    press(media, "ok")
+    player = MoviePlayer.instances[0]
+    check(type(player).__name__ == "ChannelPlayerScreen", "custom player opened")
+    check(len(raw.bindings) == 1, "only player raw bound during playback")
+    check(raw.dispatch(KEY_UP, 0) == 1, "raw up in player handled")
+    fire_timers()
+    check(player.playlist_index == 0, "raw up wraps zap to ch1")
+    press_player(player, "up")
+    check(player.playlist_index == 0, "player ActionMap duplicate suppressed")
+    check(raw.dispatch(KEY_CHANNELDOWN, 0) == 1, "raw CH- handled")
+    fire_timers(); check(player.playlist_index == 2, "CH- wraps to ch3")
+    check(raw.dispatch(KEY_CHANNELUP, 2) == 1, "raw CH+ repeat handled")
+    fire_timers(); check(player.playlist_index == 0, "CH+ wraps to ch1")
+    check(raw.dispatch(KEY_LEFT, 0) == 0, "left not intercepted in player (seek)")
+    check(raw.dispatch(KEY_RIGHT, 0) == 0, "right not intercepted in player (seek)")
+    check(session.movie_selection_opened == 0 and session.service_list_opened == 0,
+          "no device windows on raw zap")
+    check("player.zap" in open(LOG).read(), "zap logged")
+    # execEnd يفكّ (حوار فوق المشغّل) وexecBegin يعيد الربط
+    player.execEnd()
+    check(len(raw.bindings) == 0, "player execEnd unbinds raw")
+    player.execBegin()
+    check(len(raw.bindings) == 1, "player execBegin rebinds raw")
+    press_player(player, "cancel")
+    check(player.closed_count == 1, "player closed")
+    check(len(raw.bindings) == 1, "media raw rebound on return")
+    check(media.selected_index == 0 and media.current_item().name == "Channel 1",
+          "list synced to last watched")
+    press(media, "cancel")
+    check(media.closed_count == 1 and len(raw.bindings) == 1, "portal raw rebound")
+    press(portal, "cancel")
+    check(portal.closed_count == 1 and session.dialog_stack == [], "final exit")
+    check(len(raw.bindings) == 0, "no raw binding leaks after final exit")
+    check(raw.dispatch(KEY_DOWN, 0) == 0, "system keys free after exit")
+
 SCENARIOS = {
     "screens_all_buttons": sc_screens_all_buttons,
     "m3u_movieplayer": sc_m3u_movieplayer,
@@ -825,6 +928,7 @@ SCENARIOS = {
     "player_zap_slow_and_failure": sc_player_zap_slow_and_failure,
     "deferred_close_and_execbegin": sc_deferred_close_and_execbegin,
     "device_list_and_player": sc_device_list_and_player,
+    "raw_direction_keys": sc_raw_direction_keys,
 }
 SCENARIOS[scenario]()
 print("SIMULATION_OK", scenario)
@@ -886,6 +990,26 @@ class TestEnigma2Simulation(unittest.TestCase):
 
     def test_device_broken_list_and_movie_selection(self):
         self.run_scenario("device_list_and_player")
+
+    def test_raw_direction_keys_and_focus(self):
+        self.run_scenario("raw_direction_keys")
+
+    def test_skin_list_colors_explicit(self):
+        # نص القائمة الباهت على الجهاز: ألوان صريحة متباينة في كل سكين
+        import xml.etree.ElementTree as ET
+        for name in ("media_fhd.xml", "portal_fhd.xml", "subtitles_fhd.xml"):
+            path = os.path.join(PROJECT_ROOT, "skin_fhd", name)
+            root = ET.parse(path).getroot()
+            lists = [w for w in root.iter("widget") if w.get("name") == "list"]
+            self.assertEqual(len(lists), 1, name)
+            widget = lists[0]
+            for attr in ("foregroundColor", "backgroundColor",
+                         "selectionForegroundColor", "selectionBackgroundColor"):
+                self.assertTrue(widget.get(attr), "%s missing %s" % (name, attr))
+            self.assertNotEqual(widget.get("foregroundColor"),
+                                widget.get("backgroundColor"), name)
+            self.assertNotEqual(widget.get("selectionForegroundColor"),
+                                widget.get("selectionBackgroundColor"), name)
 
 
 if __name__ == "__main__":

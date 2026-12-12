@@ -30,6 +30,52 @@ except Exception:  # noqa: BLE001
     Screen = object  # type: ignore
 
 
+# ---------------------------------------------------------------------------
+# اعتراض مباشر لأكواد المفاتيح الخام عبر eActionMap
+# ---------------------------------------------------------------------------
+# على الجهاز (1.2.1) لم تعمل up/down رغم ActionMap وفهرس التحديد
+# الخاص، والنص باهت كأن القائمة غير مركّزة. الاعتراض الخام بأولوية
+# سالبة عالية يصل قبل خرائط الجهاز/InfoBar مهما كان السياق، وإعادة
+# 1 (handled) تمنع وصول الضغطة لأي خريطة أخرى. يُفك الربط عند
+# execEnd/doClose ويُعاد عند execBegin حتى لا تُحجب أزرار النظام
+# ولا تصل الضغطة لشاشة خلفية.
+KEY_UP = 103
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
+KEY_CHANNELUP = 402
+KEY_CHANNELDOWN = 403
+RAW_KEY_PRIO = -10000
+# منع ازدواج: نفس الضغطة قد تصل خاماً وعبر ActionMap؛ نافذة قصيرة
+# لكل اتجاه تكفي لأن المسارين يصلان في نفس اللحظة تقريباً، بينما
+# ضغطة ريموت جديدة تمر خاماً مجدداً فتحدّث النافذة.
+RAW_DEDUPE_SECONDS = 0.35
+
+
+def bind_raw_keys(callback: Callable[..., Any]) -> bool:
+    """ربط callback(key, flag) في eActionMap الحقيقي؛ False عند غيابه."""
+    try:
+        from enigma import eActionMap  # type: ignore
+        eActionMap.getInstance().bindAction("", RAW_KEY_PRIO, callback)
+        return True
+    except Exception as exc:  # noqa: BLE001 - ActionMap يبقى مساراً احتياطياً
+        if ENIGMA2_AVAILABLE:
+            log_exception("bind_raw_keys", exc)
+        return False
+
+
+def unbind_raw_keys(callback: Callable[..., Any]) -> bool:
+    """فك ربط callback نفسه حتى لا يحجب أزرار النظام بعد الخروج."""
+    try:
+        from enigma import eActionMap  # type: ignore
+        eActionMap.getInstance().unbindAction("", callback)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if ENIGMA2_AVAILABLE:
+            log_exception("unbind_raw_keys", exc)
+        return False
+
+
 def _try(fn, *a, **k):
     """لا يُبتلع أي خطأ صامتاً؛ يُسجّل traceback ويُعاد None."""
     try:
@@ -140,6 +186,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self._poll_timer: Any = None
         self._closed = False
         self._closing = False
+        self._raw_bound = False
+        self._last_raw_direction: Optional[Tuple[str, float]] = None
+        self._raw_key_callback = self._on_raw_key
         self._background_generation = 0
         self.last_message: str = ""
         self._enigma = ENIGMA2_AVAILABLE and session is not None
@@ -155,6 +204,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         # مؤقّت polling يُنشأ هنا على خيط الواجهة (إنشاء الشاشة) ليفرّغ
         # قائمة التسليم إن فشل ربط مؤقّت تسليم لاحق من خيط خلفية.
         self._start_poll_timer()
+        # تركيز القائمة صراحة + اعتراض خام للاتجاهات (execEnd يفكّه
+        # عند فتح شاشة ابن، وexecBegin يعيده عند الرجوع)
+        self._enable_list_selection()
+        self._bind_raw_direction_keys()
 
     # ------------------------------------------------------------------
     def _apply_skin(self) -> None:
@@ -334,6 +387,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         """نقل تحديد MenuList البصري لفهرسنا، بحماية كاملة."""
         if not ENIGMA2_AVAILABLE or _screen_gone(self):
             return
+        self._enable_list_selection()
         try:
             lst = self["list"]  # type: ignore[index]
         except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
@@ -354,6 +408,72 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 fn(index)
             except Exception as exc:  # noqa: BLE001
                 log_exception("SafeScreen sync selection instance", exc)
+
+    def _enable_list_selection(self) -> None:
+        """تفعيل تحديد MenuList صراحة؛ بدونه يظهر النص باهتاً بلا مؤشر.
+
+        ملاحظة المستخدم على الجهاز: كتابة القائمة باهتة كأن المؤشر لم
+        يدخل الإطار. eListbox يحتاج setSelectionEnable(True) على
+        الـinstance، وبعض MenuList يعرضها على المكوّن نفسه؛ نجرّب
+        الاثنين بحماية.
+        """
+        if not ENIGMA2_AVAILABLE or _screen_gone(self):
+            return
+        try:
+            lst = self["list"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
+            return
+        for target in (lst, getattr(lst, "instance", None)):
+            fn = getattr(target, "setSelectionEnable", None) if target is not None else None
+            if callable(fn):
+                try:
+                    fn(True)
+                except Exception as exc:  # noqa: BLE001
+                    log_exception("SafeScreen setSelectionEnable", exc)
+
+    # ------------------------------------------------------------------
+    # اعتراض خام للاتجاهات (قبل خرائط الجهاز)
+    # ------------------------------------------------------------------
+    def _bind_raw_direction_keys(self) -> None:
+        if not ENIGMA2_AVAILABLE or getattr(self, "_raw_bound", False):
+            return
+        if getattr(self, "_closed", False):
+            return
+        if bind_raw_keys(self._raw_key_callback):
+            self._raw_bound = True
+
+    def _unbind_raw_direction_keys(self) -> None:
+        if not getattr(self, "_raw_bound", False):
+            return
+        self._raw_bound = False
+        unbind_raw_keys(self._raw_key_callback)
+
+    def _raw_direction_recent(self, direction: str) -> bool:
+        last = getattr(self, "_last_raw_direction", None)
+        return bool(last and last[0] == direction
+                    and time.monotonic() - last[1] < RAW_DEDUPE_SECONDS)
+
+    def _on_raw_key(self, key: Any, flag: Any = 0, *args: Any) -> int:
+        """callback eActionMap: 1=handled يمنع وصول الضغطة للجهاز."""
+        direction = {KEY_UP: "up", KEY_DOWN: "down",
+                     KEY_LEFT: "left", KEY_RIGHT: "right"}.get(key)
+        if direction is None:
+            return 0  # ليس زرنا؛ اتركه للنظام
+        if getattr(self, "_closed", False):
+            self._unbind_raw_direction_keys()
+            return 0
+        if flag == 1:
+            return 1  # break: ابتلعه بلا حركة
+        if getattr(self, "_closing", False):
+            return 1  # إغلاق مؤجل: ابتلع حتى لا تصل للجهاز
+        self._last_raw_direction = (direction, time.monotonic())
+        try:
+            self.drain_ui_queue()
+            if not _screen_gone(self):
+                self._key_direction(direction)
+        except Exception as exc:  # noqa: BLE001 - لا إسقاط enigma2
+            log_exception("SafeScreen raw key %s" % direction, exc)
+        return 1
 
     # ------------------------------------------------------------------
     def key_ok(self) -> Any:
@@ -382,6 +502,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             # إغلاق مؤجل لم يكتمل؟ الشاشة عادت للمقدمة حية، فأعد فتحها
             self._closing = False
             self._enable_action_map()
+            self._bind_raw_direction_keys()
+            self._enable_list_selection()
+            self._sync_visual_selection()
             self._start_poll_timer()
             self.drain_ui_queue()
         return result
@@ -391,8 +514,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
         لا نعطّل الخريطة ولا نوقف مؤقّت polling يدوياً هنا: التسليم
         المعلّق (حلّ رابط zap مثلاً) يجب أن يصل، وexecBegin يعيد
-        التفعيل عند الرجوع.
+        التفعيل عند الرجوع. الاعتراض الخام وحده يُفك هنا حتى لا تصل
+        اتجاهات الشاشة الابن (مشغّل/حوار) لهذه الشاشة الخلفية.
         """
+        self._unbind_raw_direction_keys()
         super_exec = getattr(super(), "execEnd", None) if ENIGMA2_AVAILABLE else None
         if callable(super_exec):
             return super_exec(*args)
@@ -435,6 +560,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             self._closing = False
             self._closed = False
             self._enable_action_map()
+            self._bind_raw_direction_keys()
             self._start_poll_timer()
             raise
         append_log("screen.close", self.__class__.__name__)
@@ -451,6 +577,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             self._ui_queue = []
         self._stop_ui_timers()
         self._poll_timer = None
+        self._unbind_raw_direction_keys()
         self._disable_action_map()
         try:
             hook = getattr(self, "_on_close", None)
@@ -579,9 +706,14 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         على الأول. هنا up/down خطوة، وleft/right صفحة (10)، بلا التفاف.
         """
         try:
+            before = self.selected_index
             handler = getattr(self, "handle_" + direction, None)
             if callable(handler):
-                return handler()
+                result = handler()
+                append_log("key.direction", "%s %s index %d->%d rows=%d" % (
+                    self.__class__.__name__, direction, before,
+                    self.selected_index, len(getattr(self, "_list_rows", []) or [])))
+                return result
             rows = getattr(self, "_list_rows", []) or []
             if not rows:
                 return None
@@ -603,7 +735,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                     method()
                 except Exception as exc:  # noqa: BLE001 - فهرسنا هو المرجع
                     log_exception("_key_direction list %s" % direction, exc)
-            return self.select_index(self.selected_index + step)
+            result = self.select_index(self.selected_index + step)
+            append_log("key.direction", "%s %s index %d->%d rows=%d" % (
+                self.__class__.__name__, direction, before, result, len(rows)))
+            return result
         except Exception as exc:  # noqa: BLE001
             log_exception("key_%s:%s" % (direction, self.__class__.__name__), exc)
         return None
@@ -704,24 +839,23 @@ def _connect_timer(timer: Any, fn: Callable[[], None]) -> bool:
 
 
 def _disconnect_timer(timer: Any, fn: Callable[[], None]) -> None:
-    """فصل callback من مؤقّت قبل إيقافه حتى لا يلمس شاشة ميتة."""
-    for lst in (getattr(timer, "callback", None),):
-        remove = getattr(lst, "remove", None)
-        if callable(remove):
-            try:
-                remove(fn)
-            except Exception as exc:  # noqa: BLE001 - غير موجود أصلاً
-                append_log("timer disconnect callback", repr(exc))
+    """فصل callback من مؤقّت قبل إيقافه حتى لا يلمس شاشة ميتة.
+
+    الفحص قبل الحذف: على الجهاز كان الحذف الأعمى يرمي ValueError
+    ويملأ السجل ضجيجاً عند كل إغلاق شاشة.
+    """
+    lists = [getattr(timer, "callback", None)]
     timeout = getattr(timer, "timeout", None)
     getter = getattr(timeout, "get", None)
     if callable(getter):
         try:
-            lst = getter()
-            remove = getattr(lst, "remove", None)
-            if callable(remove):
-                remove(fn)
+            lists.append(getter())
         except Exception as exc:  # noqa: BLE001
             append_log("timer disconnect timeout.get", repr(exc))
+    for lst in lists:
+        remove = getattr(lst, "remove", None)
+        if callable(remove) and isinstance(lst, list) and fn in lst:
+            remove(fn)
 
 
 def _register_timer(screen: Any, timer: Any, fn: Callable[[], None]) -> None:
@@ -837,6 +971,11 @@ def _dispatch_key(screen: Any, key: str) -> Any:
     if callable(drain):
         drain()
     if _screen_gone(screen):
+        return None
+    # ازدواج المسارين: الضغطة نفسها وصلت خاماً قبل لحظة ونفّذت
+    # الحركة؛ وصولها عبر ActionMap الآن يجب ألا يحرّك ثانية.
+    recent = getattr(screen, "_raw_direction_recent", None)
+    if key in ("up", "down", "left", "right") and callable(recent) and recent(key):
         return None
     handler = getattr(screen, "key_" + key, None)
     if not callable(handler):

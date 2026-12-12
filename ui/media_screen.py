@@ -216,7 +216,7 @@ class MediaScreen(SafeScreen):
             return {"items": items, "categories": categories}
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq or self.is_closed:
+            if seq != getattr(self, "_load_seq", -1) or self.is_closed:
                 return  # نتيجة قديمة أو شاشة مغلقة — تُهمل تماماً
             self.loading = False
             if exc is not None:
@@ -594,7 +594,7 @@ class MediaScreen(SafeScreen):
             return episodes
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq or self.is_closed:
+            if seq != getattr(self, "_load_seq", -1) or self.is_closed:
                 return
             self.loading = False
             if exc is not None:
@@ -668,7 +668,7 @@ class MediaScreen(SafeScreen):
             return self.playback_for(item, restart=restart, resolved_url=url)
 
         def on_done(result: Any, exc: Optional[BaseException]) -> None:
-            if seq != self._load_seq or self.is_closed:
+            if seq != getattr(self, "_load_seq", -1) or self.is_closed:
                 self._playback_pending = False
                 return
             self.loading = False

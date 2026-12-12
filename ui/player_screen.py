@@ -23,10 +23,18 @@ from typing import Any, Callable, List, Optional
 
 try:
     from .crash_logger import append_log, log_exception
+    from .base_screen import (KEY_CHANNELDOWN, KEY_CHANNELUP, KEY_DOWN,
+                              KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
+                              unbind_raw_keys)
     from ..redact import redact_text
 except ImportError:  # pragma: no cover
     from crash_logger import append_log, log_exception  # type: ignore
+    from base_screen import (KEY_CHANNELDOWN, KEY_CHANNELUP, KEY_DOWN,  # type: ignore
+                             KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
+                             unbind_raw_keys)
     from redact import redact_text  # type: ignore
+
+import time as _time
 
 try:  # Enigma2
     from Screens.InfoBar import MoviePlayer as _MoviePlayerBase  # type: ignore
@@ -62,7 +70,13 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         self._on_save_resume = on_save_resume
         self._zap_seq = 0
         self._zap_target: Optional[int] = None
+        self._last_zap_at = 0.0
+        self._last_zap_delta = 0
         self._player_closed = False
+        self._player_closing = False
+        self._raw_bound = False
+        self._last_raw_zap: Optional[Any] = None
+        self._raw_key_callback = self._on_raw_key
         self._infobar_shown = 0
         self._last_zap_error: Optional[str] = None
         if MOVIEPLAYER_AVAILABLE:
@@ -71,6 +85,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             self.session = session
             self.serviceref = serviceref
         self._install_player_action_map()
+        self._bind_raw_zap_keys()
         # تنظيف عند الإغلاق عبر onClose القياسية إن وُجدت
         on_close = getattr(self, "onClose", None)
         if isinstance(on_close, list):
@@ -126,19 +141,78 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             log_exception("ChannelPlayer ActionMap install", exc)
 
     # ------------------------------------------------------------------
+    # اعتراض خام up/down/CH قبل خرائط الجهاز (left/right seek يبقى)
+    # ------------------------------------------------------------------
+    def _bind_raw_zap_keys(self) -> None:
+        if not MOVIEPLAYER_AVAILABLE or getattr(self, "_raw_bound", False):
+            return
+        if getattr(self, "_player_closed", False):
+            return
+        if bind_raw_keys(self._raw_key_callback):
+            self._raw_bound = True
+
+    def _unbind_raw_zap_keys(self) -> None:
+        if not getattr(self, "_raw_bound", False):
+            return
+        self._raw_bound = False
+        unbind_raw_keys(self._raw_key_callback)
+
+    def _raw_zap_recent(self, delta: int) -> bool:
+        last = getattr(self, "_last_raw_zap", None)
+        return bool(last and last[0] == delta
+                    and _time.monotonic() - last[1] < RAW_DEDUPE_SECONDS)
+
+    def _on_raw_key(self, key: Any, flag: Any = 0, *args: Any) -> int:
+        """callback eActionMap: 1=handled؛ left/right لا تُعترض (seek)."""
+        delta = {KEY_UP: 1, KEY_CHANNELUP: 1,
+                 KEY_DOWN: -1, KEY_CHANNELDOWN: -1}.get(key)
+        if delta is None:
+            return 0
+        if getattr(self, "_player_closed", False):
+            self._unbind_raw_zap_keys()
+            return 0
+        if flag == 1:
+            return 1  # break: ابتلعه بلا زاب
+        if getattr(self, "_player_closing", False):
+            return 1  # إغلاق مؤجل: ابتلع حتى لا تصل للجهاز
+        self._last_raw_zap = (delta, _time.monotonic())
+        try:
+            self._zap(delta, source='raw')
+        except Exception as exc:  # noqa: BLE001 - لا إسقاط enigma2
+            log_exception("ChannelPlayer raw key", exc)
+        return 1
+
+    def execBegin(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        result = None
+        super_exec = getattr(super(), "execBegin", None) if MOVIEPLAYER_AVAILABLE else None
+        if callable(super_exec):
+            result = super_exec(*args)
+        if not getattr(self, "_player_closed", False):
+            self._bind_raw_zap_keys()
+        return result
+
+    def execEnd(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        # حوار فوق المشغّل (صوت/ترجمة) يحتاج up/down لنفسه
+        self._unbind_raw_zap_keys()
+        super_exec = getattr(super(), "execEnd", None) if MOVIEPLAYER_AVAILABLE else None
+        if callable(super_exec):
+            return super_exec(*args)
+        return None
+
+    # ------------------------------------------------------------------
     # تجاوز طرق InfoBar التي تربطها الخرائط الافتراضية
     # ------------------------------------------------------------------
     def switchChannelUp(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
-        return self.zap_next()
+        return self.zap_next(source='infobar')
 
     def switchChannelDown(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_previous()
+        return self.zap_previous(source='infobar')
 
     def zapUp(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_next()
+        return self.zap_next(source='infobar')
 
     def zapDown(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_previous()
+        return self.zap_previous(source='infobar')
 
     def switchChannelList(self, *args: Any) -> Any:  # noqa: N802
         # up/down في InfoBar يفتحان قائمة قنوات الجهاز؛ عندنا شريط معلومات
@@ -201,6 +275,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         """EXIT: حفظ الاستئناف ثم إغلاق المشغّل والرجوع للقائمة."""
         if self._player_closed:
             return None
+        self._player_closing = True
         self._save_resume()
         self._zap_seq += 1  # إبطال أي zap معلّق
         self._zap_target = None
@@ -213,6 +288,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
 
     def _cleanup_player(self) -> None:
         self._player_closed = True
+        self._unbind_raw_zap_keys()
         self._zap_seq += 1
         self._zap_target = None
 
@@ -242,15 +318,31 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             return self._playlist[self._playlist_index]
         return None
 
-    def zap_next(self) -> Any:
-        return self._zap(1)
+    def zap_next(self, source: str = "actionmap") -> Any:
+        # ازدواج: نفس الضغطة نُفّذت خاماً قبل لحظة
+        if source != "raw" and self._raw_zap_recent(1):
+            return None
+        return self._zap(1, source=source)
 
-    def zap_previous(self) -> Any:
-        return self._zap(-1)
+    def zap_previous(self, source: str = "actionmap") -> Any:
+        if source != "raw" and self._raw_zap_recent(-1):
+            return None
+        return self._zap(-1, source=source)
 
-    def _zap(self, delta: int) -> Any:
+    def _zap(self, delta: int, source: str = 'actionmap') -> Any:
         if self._player_closed or not self._playlist:
             return None
+        # ازدواج مؤكد من سجل الجهاز: الضغطة الواحدة تصل عبر مسارين
+        # (ActionMap + تجاوز InfoBar) بفارق أجزاء من الثانية فتقفز قناتين.
+        import time as _time
+        now = _time.monotonic()
+        if (delta == getattr(self, "_last_zap_delta", 0)
+                and source != getattr(self, "_last_zap_source", "")
+                and now - getattr(self, "_last_zap_at", 0.0) < 0.08):
+            return None
+        self._last_zap_at = now
+        self._last_zap_delta = delta
+        self._last_zap_source = source
         if len(self._playlist) == 1:
             self.show_infobar()
             return self.current_playlist_item()
@@ -260,7 +352,8 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         self._zap_seq += 1
         seq = self._zap_seq
         item = self._playlist[target]
-        append_log("player.zap", "to index=%d name=%s" % (target, getattr(item, "name", "")))
+        append_log("player.zap", "delta=%+d index %d->%d rows=%d" % (
+            delta, self._playlist_index, target, len(self._playlist)))
         # حفظ استئناف العنصر الحالي قبل التبديل (الموضع ما زال له)
         if target != self._playlist_index:
             self._save_resume()
@@ -279,7 +372,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
                               exc if isinstance(exc, Exception) else None)
                 self.show_infobar()  # نبقى على القناة الحالية، لا تعليق
                 return
-            if self._play_playback(playback, item):
+            if self._play_playback(playback, item, target):
                 self._playlist_index = target
                 self._last_zap_error = None
                 if callable(self._on_index_changed):
@@ -297,7 +390,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             log_exception("ChannelPlayer zap resolver call", exc)
         return item
 
-    def _play_playback(self, playback: Any, item: Any) -> bool:
+    def _play_playback(self, playback: Any, item: Any, target_index: int = -1) -> bool:
         """تشغيل خدمة جديدة داخل المشغّل؛ لا خدمة غير صالحة لطبقة C++."""
         session = getattr(self, "session", None)
         nav = getattr(session, "nav", None) if session is not None else None
@@ -331,7 +424,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
                 set_title(getattr(item, "name", "") or "")
             except Exception as exc:  # noqa: BLE001
                 log_exception("ChannelPlayer setTitle", exc)
-        append_log("player.zap.play", str(getattr(item, "name", "")))
+        append_log("player.zap.play", "index=%d" % target_index)
         return True
 
 
