@@ -839,24 +839,23 @@ def _connect_timer(timer: Any, fn: Callable[[], None]) -> bool:
 
 
 def _disconnect_timer(timer: Any, fn: Callable[[], None]) -> None:
-    """فصل callback من مؤقّت قبل إيقافه حتى لا يلمس شاشة ميتة."""
-    for lst in (getattr(timer, "callback", None),):
-        remove = getattr(lst, "remove", None)
-        if callable(remove):
-            try:
-                remove(fn)
-            except Exception as exc:  # noqa: BLE001 - غير موجود أصلاً
-                append_log("timer disconnect callback", repr(exc))
+    """فصل callback من مؤقّت قبل إيقافه حتى لا يلمس شاشة ميتة.
+
+    الفحص قبل الحذف: على الجهاز كان الحذف الأعمى يرمي ValueError
+    ويملأ السجل ضجيجاً عند كل إغلاق شاشة.
+    """
+    lists = [getattr(timer, "callback", None)]
     timeout = getattr(timer, "timeout", None)
     getter = getattr(timeout, "get", None)
     if callable(getter):
         try:
-            lst = getter()
-            remove = getattr(lst, "remove", None)
-            if callable(remove):
-                remove(fn)
+            lists.append(getter())
         except Exception as exc:  # noqa: BLE001
             append_log("timer disconnect timeout.get", repr(exc))
+    for lst in lists:
+        remove = getattr(lst, "remove", None)
+        if callable(remove) and isinstance(lst, list) and fn in lst:
+            remove(fn)
 
 
 def _register_timer(screen: Any, timer: Any, fn: Callable[[], None]) -> None:

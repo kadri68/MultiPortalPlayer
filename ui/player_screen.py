@@ -70,6 +70,8 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         self._on_save_resume = on_save_resume
         self._zap_seq = 0
         self._zap_target: Optional[int] = None
+        self._last_zap_at = 0.0
+        self._last_zap_delta = 0
         self._player_closed = False
         self._player_closing = False
         self._raw_bound = False
@@ -175,7 +177,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             return 1  # إغلاق مؤجل: ابتلع حتى لا تصل للجهاز
         self._last_raw_zap = (delta, _time.monotonic())
         try:
-            self._zap(delta)
+            self._zap(delta, source='raw')
         except Exception as exc:  # noqa: BLE001 - لا إسقاط enigma2
             log_exception("ChannelPlayer raw key", exc)
         return 1
@@ -201,16 +203,16 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
     # تجاوز طرق InfoBar التي تربطها الخرائط الافتراضية
     # ------------------------------------------------------------------
     def switchChannelUp(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
-        return self.zap_next()
+        return self.zap_next(source='infobar')
 
     def switchChannelDown(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_previous()
+        return self.zap_previous(source='infobar')
 
     def zapUp(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_next()
+        return self.zap_next(source='infobar')
 
     def zapDown(self, *args: Any) -> Any:  # noqa: N802
-        return self.zap_previous()
+        return self.zap_previous(source='infobar')
 
     def switchChannelList(self, *args: Any) -> Any:  # noqa: N802
         # up/down في InfoBar يفتحان قائمة قنوات الجهاز؛ عندنا شريط معلومات
@@ -316,20 +318,31 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             return self._playlist[self._playlist_index]
         return None
 
-    def zap_next(self) -> Any:
+    def zap_next(self, source: str = "actionmap") -> Any:
         # ازدواج: نفس الضغطة نُفّذت خاماً قبل لحظة
-        if self._raw_zap_recent(1):
+        if source != "raw" and self._raw_zap_recent(1):
             return None
-        return self._zap(1)
+        return self._zap(1, source=source)
 
-    def zap_previous(self) -> Any:
-        if self._raw_zap_recent(-1):
+    def zap_previous(self, source: str = "actionmap") -> Any:
+        if source != "raw" and self._raw_zap_recent(-1):
             return None
-        return self._zap(-1)
+        return self._zap(-1, source=source)
 
-    def _zap(self, delta: int) -> Any:
+    def _zap(self, delta: int, source: str = 'actionmap') -> Any:
         if self._player_closed or not self._playlist:
             return None
+        # ازدواج مؤكد من سجل الجهاز: الضغطة الواحدة تصل عبر مسارين
+        # (ActionMap + تجاوز InfoBar) بفارق أجزاء من الثانية فتقفز قناتين.
+        import time as _time
+        now = _time.monotonic()
+        if (delta == getattr(self, "_last_zap_delta", 0)
+                and source != getattr(self, "_last_zap_source", "")
+                and now - getattr(self, "_last_zap_at", 0.0) < 0.08):
+            return None
+        self._last_zap_at = now
+        self._last_zap_delta = delta
+        self._last_zap_source = source
         if len(self._playlist) == 1:
             self.show_infobar()
             return self.current_playlist_item()
