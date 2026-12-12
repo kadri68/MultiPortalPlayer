@@ -41,13 +41,16 @@ _VALID_SCHEMES = ("http", "https", "rtsp", "rtmp", "udp", "rtp")
 class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
     """MoviePlayer بتنقّل داخل قائمة الإضافة لا قنوات الجهاز."""
 
-    def __init__(self, session: Any = None, serviceref: Any = None, *args: Any,
+    def __init__(self, session: Any = None, serviceref: Any = None,
                  playlist_items: Optional[List[Any]] = None,
                  playlist_index: int = 0,
                  zap_resolver: Optional[Callable[..., None]] = None,
                  on_index_changed: Optional[Callable[..., None]] = None,
                  on_save_resume: Optional[Callable[[], None]] = None,
-                 **kwargs: Any) -> None:
+                 *args: Any, **kwargs: Any) -> None:
+        # كل الوسائط موضعية: openWithCallback في بعض صور OpenATV لا
+        # يقبل kwargs، فكان فتح المشغّل يفشل ويسقط لـMoviePlayer
+        # القياسي الذي يفتح Movie Selection عند up/down.
         # خصائصنا قبل super().__init__ لأن MoviePlayer يربط خرائطه
         # الافتراضية بطرقنا المتجاوزة أثناء إنشائه.
         self._playlist = list(playlist_items or [])
@@ -63,7 +66,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         self._infobar_shown = 0
         self._last_zap_error: Optional[str] = None
         if MOVIEPLAYER_AVAILABLE:
-            super().__init__(session, serviceref, *args, **kwargs)
+            super().__init__(session, serviceref)
         else:  # pragma: no cover - MediaScreen لا يفتحه عند غياب MoviePlayer
             self.session = session
             self.serviceref = serviceref
@@ -95,6 +98,13 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             # DirectionActions
             "up": self.zap_next,
             "down": self.zap_previous,
+            # أفعال فتح أفلام الجهاز المحلية: شريط معلومات لا نافذة أفلام
+            "showMovies": self.show_infobar,
+            "showMovieSelection": self.show_infobar,
+            "openMovieList": self.show_infobar,
+            "openMovieSelection": self.show_infobar,
+            "movieList": self.show_infobar,
+            "showMovieList": self.show_infobar,
             # OkCancelActions / InfobarShowHideActions
             "ok": self.show_infobar,
             "info": self.show_infobar,
@@ -105,7 +115,8 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         try:
             self["mppPlayerActions"] = ActionMap(
                 ["InfobarChannelSelection", "DirectionActions",
-                 "OkCancelActions", "InfobarShowHideActions"],
+                 "OkCancelActions", "InfobarShowHideActions",
+                 "InfobarMovieSelectionActions", "MoviePlayerActions"],
                 actions,
                 # أولوية سالبة = تُعالج قبل خرائط InfoBar الافتراضية
                 # (prio=0) فلا تفتح up/down نوافذ الجهاز.
@@ -134,6 +145,27 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         return self.show_infobar()
 
     def openServiceList(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    # طرق فتح أفلام الجهاز المحلية في InfoBar/MoviePlayer: على الجهاز
+    # up/down لخدمة 4097 فتحا Movie Selection على القرص الخارجي؛
+    # عندنا شريط معلومات فقط مهما كان الزر/السياق الذي ناداها.
+    def showMovies(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def showMovieSelection(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def openMovieList(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def openMovieSelection(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def movieList(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def showMovieList(self, *args: Any) -> Any:  # noqa: N802
         return self.show_infobar()
 
     def leavePlayer(self, *args: Any) -> Any:  # noqa: N802
