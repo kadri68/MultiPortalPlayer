@@ -16,5 +16,5 @@
 	<eLabel text="التصنيف" position="60,920" size="160,50" font="Regular;28" foregroundColor="#A0A0B0" valign="center" />
 	<widget name="search" position="230,915" size="770,56" font="Regular;30" backgroundColor="#16213E" foregroundColor="#EAEAEA" />
 	<!-- تلميحات تعكس الفعل الحقيقي -->
-	<eLabel text="OK: تشغيل/حلقات    GREEN: تبويب    YELLOW: تصنيف    RED: مفضلة    BLUE: ترجمة    INFO: تفاصيل    EXIT: رجوع" position="60,990" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
+	<eLabel text="OK: تشغيل/حلقات    GREEN: تبويب    YELLOW: تصنيف    RED: مفضلة    BLUE: ترجمة    INFO: تفاصيل    EXIT: رجوع  |  أثناء التشغيل: UP/DOWN أو CH+/CH- تنقّل بين القنوات    EXIT رجوع للقائمة" position="60,990" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
 </screen>

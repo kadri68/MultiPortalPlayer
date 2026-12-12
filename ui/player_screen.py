@@ -1,0 +1,306 @@
+# -*- coding: utf-8 -*-
+"""
+مشغّل خاص (ui.player_screen) — MoviePlayer مع تنقّل بين القنوات.
+
+على الجهاز (OpenATV) كان MoviePlayer القياسي يفتح نوافذ الجهاز عند
+up/down (قائمة قنوات النظام) ولا يتنقّل داخل قائمة الإضافة. هذا
+المشغّل يرث MoviePlayer ويتجاوز طرق InfoBar التي تربطها خرائطه
+الافتراضية، ويضيف ActionMap بأولوية أعلى:
+
+- up / CH+ : العنصر التالي في القائمة الظاهرة (مع التفاف)
+- down / CH- : العنصر السابق
+- OK / INFO : شريط المعلومات (لا قائمة قنوات الجهاز)
+- EXIT / Cancel : إغلاق المشغّل والرجوع لقائمة القنوات مباشرة
+- left/right وبقية أزرار MoviePlayer (pause/audio/subtitle) كما هي
+
+حلّ رابط العنصر التالي (Stalker create_link خصوصاً) يتم في الخلفية
+عبر MediaScreen، والتسليم لخيط الواجهة بآليتها الحالية. لا خصائص
+باسم يظلّل Screen/dict (لا items/sources/title/onClose إلخ).
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, List, Optional
+
+try:
+    from .crash_logger import append_log, log_exception
+    from ..redact import redact_text
+except ImportError:  # pragma: no cover
+    from crash_logger import append_log, log_exception  # type: ignore
+    from redact import redact_text  # type: ignore
+
+try:  # Enigma2
+    from Screens.InfoBar import MoviePlayer as _MoviePlayerBase  # type: ignore
+    MOVIEPLAYER_AVAILABLE = True
+except Exception:  # noqa: BLE001 - غيابه يعني سقوط MediaScreen الآمن
+    _MoviePlayerBase = object  # type: ignore
+    MOVIEPLAYER_AVAILABLE = False
+
+_VALID_SCHEMES = ("http", "https", "rtsp", "rtmp", "udp", "rtp")
+
+
+class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
+    """MoviePlayer بتنقّل داخل قائمة الإضافة لا قنوات الجهاز."""
+
+    def __init__(self, session: Any = None, serviceref: Any = None, *args: Any,
+                 playlist_items: Optional[List[Any]] = None,
+                 playlist_index: int = 0,
+                 zap_resolver: Optional[Callable[..., None]] = None,
+                 on_index_changed: Optional[Callable[..., None]] = None,
+                 on_save_resume: Optional[Callable[[], None]] = None,
+                 **kwargs: Any) -> None:
+        # خصائصنا قبل super().__init__ لأن MoviePlayer يربط خرائطه
+        # الافتراضية بطرقنا المتجاوزة أثناء إنشائه.
+        self._playlist = list(playlist_items or [])
+        self._playlist_index = int(playlist_index or 0)
+        if self._playlist:
+            self._playlist_index %= len(self._playlist)
+        self._zap_resolver = zap_resolver
+        self._on_index_changed = on_index_changed
+        self._on_save_resume = on_save_resume
+        self._zap_seq = 0
+        self._zap_target: Optional[int] = None
+        self._player_closed = False
+        self._infobar_shown = 0
+        self._last_zap_error: Optional[str] = None
+        if MOVIEPLAYER_AVAILABLE:
+            super().__init__(session, serviceref, *args, **kwargs)
+        else:  # pragma: no cover - MediaScreen لا يفتحه عند غياب MoviePlayer
+            self.session = session
+            self.serviceref = serviceref
+        self._install_player_action_map()
+        # تنظيف عند الإغلاق عبر onClose القياسية إن وُجدت
+        on_close = getattr(self, "onClose", None)
+        if isinstance(on_close, list):
+            on_close.append(self._cleanup_player)
+
+    # ------------------------------------------------------------------
+    # ActionMap خاص بأولوية تتغلب على خرائط InfoBar الافتراضية
+    # ------------------------------------------------------------------
+    def _install_player_action_map(self) -> None:
+        try:
+            from Components.ActionMap import ActionMap  # type: ignore
+        except Exception as exc:  # noqa: BLE001 - خارج Enigma2
+            if MOVIEPLAYER_AVAILABLE:
+                log_exception("ChannelPlayer ActionMap import", exc)
+            return
+        actions = {
+            # InfobarChannelSelection
+            "switchChannelUp": self.zap_next,
+            "switchChannelDown": self.zap_previous,
+            "switchChannelList": self.show_infobar,
+            "zapUp": self.zap_next,
+            "zapDown": self.zap_previous,
+            "channelUp": self.zap_next,
+            "channelDown": self.zap_previous,
+            # DirectionActions
+            "up": self.zap_next,
+            "down": self.zap_previous,
+            # OkCancelActions / InfobarShowHideActions
+            "ok": self.show_infobar,
+            "info": self.show_infobar,
+            "cancel": self.close_player,
+            "exit": self.close_player,
+            "back": self.close_player,
+        }
+        try:
+            self["mppPlayerActions"] = ActionMap(
+                ["InfobarChannelSelection", "DirectionActions",
+                 "OkCancelActions", "InfobarShowHideActions"],
+                actions,
+                # أولوية سالبة = تُعالج قبل خرائط InfoBar الافتراضية
+                # (prio=0) فلا تفتح up/down نوافذ الجهاز.
+                prio=-10,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_exception("ChannelPlayer ActionMap install", exc)
+
+    # ------------------------------------------------------------------
+    # تجاوز طرق InfoBar التي تربطها الخرائط الافتراضية
+    # ------------------------------------------------------------------
+    def switchChannelUp(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        return self.zap_next()
+
+    def switchChannelDown(self, *args: Any) -> Any:  # noqa: N802
+        return self.zap_previous()
+
+    def zapUp(self, *args: Any) -> Any:  # noqa: N802
+        return self.zap_next()
+
+    def zapDown(self, *args: Any) -> Any:  # noqa: N802
+        return self.zap_previous()
+
+    def switchChannelList(self, *args: Any) -> Any:  # noqa: N802
+        # up/down في InfoBar يفتحان قائمة قنوات الجهاز؛ عندنا شريط معلومات
+        return self.show_infobar()
+
+    def openServiceList(self, *args: Any) -> Any:  # noqa: N802
+        return self.show_infobar()
+
+    def leavePlayer(self, *args: Any) -> Any:  # noqa: N802
+        # EXIT يرجع لقائمة القنوات مباشرة، بلا حوار "إيقاف التشغيل؟"
+        return self.close_player()
+
+    def handleLeave(self, *args: Any) -> Any:  # noqa: N802
+        return self.close_player()
+
+    # ------------------------------------------------------------------
+    # شريط المعلومات / الإغلاق
+    # ------------------------------------------------------------------
+    def show_infobar(self) -> bool:
+        self._infobar_shown += 1
+        for name in ("doShow", "showInfobar", "toggleShow"):
+            fn = getattr(super(), name, None) if MOVIEPLAYER_AVAILABLE else None
+            if callable(fn):
+                try:
+                    fn()
+                    return True
+                except Exception as exc:  # noqa: BLE001 - جرّب التالي
+                    log_exception("ChannelPlayer show infobar %s" % name, exc)
+        show = getattr(super(), "show", None) if MOVIEPLAYER_AVAILABLE else None
+        if callable(show):
+            try:
+                show()
+                return True
+            except Exception as exc:  # noqa: BLE001
+                log_exception("ChannelPlayer show", exc)
+        return False
+
+    def close_player(self) -> Any:
+        """EXIT: حفظ الاستئناف ثم إغلاق المشغّل والرجوع للقائمة."""
+        if self._player_closed:
+            return None
+        self._save_resume()
+        self._zap_seq += 1  # إبطال أي zap معلّق
+        self._zap_target = None
+        append_log("player.close", "index=%d" % self._playlist_index)
+        close = getattr(super(), "close", None) if MOVIEPLAYER_AVAILABLE else None
+        if callable(close):
+            return close()
+        self._player_closed = True
+        return None
+
+    def _cleanup_player(self) -> None:
+        self._player_closed = True
+        self._zap_seq += 1
+        self._zap_target = None
+
+    def doClose(self, *retval: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        self._cleanup_player()
+        do_close = getattr(super(), "doClose", None) if MOVIEPLAYER_AVAILABLE else None
+        if callable(do_close):
+            return do_close(*retval)
+        return None
+
+    def _save_resume(self) -> None:
+        if callable(self._on_save_resume):
+            try:
+                self._on_save_resume()
+            except Exception as exc:  # noqa: BLE001 - الحفظ لا يكسر الخروج
+                log_exception("ChannelPlayer save resume", exc)
+
+    # ------------------------------------------------------------------
+    # التنقّل بين العناصر
+    # ------------------------------------------------------------------
+    @property
+    def playlist_index(self) -> int:
+        return self._playlist_index
+
+    def current_playlist_item(self) -> Optional[Any]:
+        if 0 <= self._playlist_index < len(self._playlist):
+            return self._playlist[self._playlist_index]
+        return None
+
+    def zap_next(self) -> Any:
+        return self._zap(1)
+
+    def zap_previous(self) -> Any:
+        return self._zap(-1)
+
+    def _zap(self, delta: int) -> Any:
+        if self._player_closed or not self._playlist:
+            return None
+        if len(self._playlist) == 1:
+            self.show_infobar()
+            return self.current_playlist_item()
+        base = self._zap_target if self._zap_target is not None else self._playlist_index
+        target = (base + delta) % len(self._playlist)
+        self._zap_target = target
+        self._zap_seq += 1
+        seq = self._zap_seq
+        item = self._playlist[target]
+        append_log("player.zap", "to index=%d name=%s" % (target, getattr(item, "name", "")))
+        # حفظ استئناف العنصر الحالي قبل التبديل (الموضع ما زال له)
+        if target != self._playlist_index:
+            self._save_resume()
+        if not callable(self._zap_resolver):
+            self._zap_target = None
+            return None
+
+        def on_done(playback: Any, exc: Optional[BaseException]) -> None:
+            # يُسلَّم على خيط الواجهة عبر MediaScreen؛ الأحدث يفوز
+            if seq != self._zap_seq or self._player_closed:
+                return
+            self._zap_target = None
+            if exc is not None or playback is None:
+                self._last_zap_error = redact_text(str(exc)) if exc else "تعذّر حلّ الرابط"
+                log_exception("ChannelPlayer zap resolve",
+                              exc if isinstance(exc, Exception) else None)
+                self.show_infobar()  # نبقى على القناة الحالية، لا تعليق
+                return
+            if self._play_playback(playback, item):
+                self._playlist_index = target
+                self._last_zap_error = None
+                if callable(self._on_index_changed):
+                    try:
+                        self._on_index_changed(target, item, playback)
+                    except Exception as cb_exc:  # noqa: BLE001
+                        log_exception("ChannelPlayer index sync", cb_exc)
+                self.show_infobar()
+
+        try:
+            self._zap_resolver(item, on_done)
+        except Exception as exc:  # noqa: BLE001
+            self._zap_target = None
+            self._last_zap_error = redact_text(str(exc))
+            log_exception("ChannelPlayer zap resolver call", exc)
+        return item
+
+    def _play_playback(self, playback: Any, item: Any) -> bool:
+        """تشغيل خدمة جديدة داخل المشغّل؛ لا خدمة غير صالحة لطبقة C++."""
+        session = getattr(self, "session", None)
+        nav = getattr(session, "nav", None) if session is not None else None
+        if nav is None or not callable(getattr(nav, "playService", None)):
+            return False
+        url = (getattr(playback, "url", "") or "").strip()
+        scheme = url.split(":", 1)[0].lower() if ":" in url else ""
+        if scheme not in _VALID_SCHEMES:
+            self._last_zap_error = "رابط بث غير صالح"
+            return False
+        try:
+            from enigma import eServiceReference  # type: ignore
+            ref = eServiceReference(playback.service_reference)
+            valid = getattr(ref, "valid", None)
+            if callable(valid) and not valid():
+                raise ValueError("مرجع خدمة غير صالح")
+        except Exception as exc:  # noqa: BLE001
+            self._last_zap_error = redact_text(str(exc))
+            log_exception("ChannelPlayer eServiceReference", exc)
+            return False
+        try:
+            nav.playService(ref)
+        except Exception as exc:  # noqa: BLE001
+            self._last_zap_error = redact_text(str(exc))
+            log_exception("ChannelPlayer playService", exc)
+            return False
+        self.serviceref = ref
+        set_title = getattr(self, "setTitle", None)
+        if callable(set_title):
+            try:
+                set_title(getattr(item, "name", "") or "")
+            except Exception as exc:  # noqa: BLE001
+                log_exception("ChannelPlayer setTitle", exc)
+        append_log("player.zap.play", str(getattr(item, "name", "")))
+        return True
+
+
+__all__ = ["ChannelPlayerScreen", "MOVIEPLAYER_AVAILABLE"]
