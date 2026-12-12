@@ -7,7 +7,8 @@
 **بأمان**، و**بدون كسر البيئة عند غياب وحدات `enigma`** (اختبار سطح مكتب/Termux).
 
 أوضاع المشغل (`PlayerMode`):
-- `AUTO`        : اكتشاف تلقائي (إن وُجد ServiceApp/exteplayer3 → exteplayer3، وإلا مشغل النظام)؛ بلا `enigma` → SYSTEM.
+- `AUTO`        : مشغل النظام 4097 افتراضياً (الأصلح للمباشر/HLS)؛ لا يُختار
+  exteplayer3/5002 إلا عند وجود ترويسات مطلوبة وتوفر ServiceApp فعلياً.
 - `EXTEPLAYER3` : ServiceApp exteplayer3، نوع خدمة **5002**.
 - `GSTPLAYER`   : ServiceApp gstplayer، نوع خدمة **5001**.
 - `SYSTEM`      : مشغل Enigma2 القياسي، نوع خدمة **4097** (`eServiceReference`).
@@ -135,12 +136,15 @@ class StreamPlayback:
     def __post_init__(self) -> None:
         self.mode = PlayerMode.from_value(self.mode)
         if self.service_type is None:
+            # AUTO لا يعني 5002 لمجرد وجود ServiceApp؛ الترويسات فقط تبرره.
+            self.mode = resolve_player_mode(self.mode, headers=self.headers)
             self.service_type = PLAYER_SERVICE_TYPES.get(self.mode, SYSTEM_SERVICE_TYPE)
         else:
             self.service_type = int(self.service_type)
         if not self.service_reference:
             self.service_reference = build_service_reference(
-                self.url, name=self.name, mode=self.mode, service_type=self.service_type, headers=None)
+                self.url, name=self.name, mode=self.mode, service_type=self.service_type,
+                headers=self.headers, inline_headers=True)
         if not self.url_with_headers:
             self.url_with_headers = append_headers_to_url(self.url, self.headers) if self.headers else self.url
         if not self.service_reference_with_headers:
@@ -232,18 +236,27 @@ def _serviceapp_available() -> bool:
     return False
 
 
-def resolve_player_mode(mode: Union[str, PlayerMode, None] = None) -> PlayerMode:
-    """تحديد وضع المشغل؛ `auto` يختار exteplayer3 إن توفّر ServiceApp، وإلا SYSTEM."""
+def resolve_player_mode(mode: Union[str, PlayerMode, None] = None,
+                        headers: Optional[Dict[str, str]] = None) -> PlayerMode:
+    """تحديد وضع المشغل.
+
+    `auto` = SYSTEM/4097 افتراضياً، خصوصاً للقنوات المباشرة وHLS. لا يُستخدم
+    exteplayer3/5002 تلقائياً إلا إذا وُجدت ترويسات يجب تمريرها inline
+    وكان ServiceApp متوفراً فعلياً؛ مجرد وجود مجلده لا يكفي لتغيير المشغل.
+    """
     pm = PlayerMode.from_value(mode)
     if pm is not PlayerMode.AUTO:
         return pm
-    return PlayerMode.EXTEPLAYER3 if _serviceapp_available() else PlayerMode.SYSTEM
+    if headers and _serviceapp_available():
+        return PlayerMode.EXTEPLAYER3
+    return PlayerMode.SYSTEM
 
 
-def service_type_for(mode: Union[str, PlayerMode, None], service_type: Optional[int] = None) -> int:
+def service_type_for(mode: Union[str, PlayerMode, None], service_type: Optional[int] = None,
+                     headers: Optional[Dict[str, str]] = None) -> int:
     if service_type is not None:
         return int(service_type)
-    pm = resolve_player_mode(mode)
+    pm = resolve_player_mode(mode, headers=headers)
     return PLAYER_SERVICE_TYPES.get(pm, SYSTEM_SERVICE_TYPE)
 
 
@@ -259,8 +272,18 @@ def normalize_stream_url(url: Optional[str]) -> str:
 
 
 def escape_service_url(url: str, safe: str = "") -> str:
-    """تهريب رابط الخدمة لحقل URL في eServiceReference."""
-    return quote(normalize_stream_url(url), safe=safe)
+    """تهريب رابط الخدمة لحقل URL في eServiceReference بصيغة البوكيهات.
+
+    الصيغة القياسية مثلاً:
+    ``4097:0:1:0:0:0:0:0:0:0:http%3a//host:8080/live.m3u8?x=1:Name``
+
+    أي يُهرَّب ``:`` فقط إلى ``%3a`` حتى لا ينكسر تقسيم الحقول، وتبقى
+    ``//`` والمسار والمنفذ والاستعلام كما هي. الترميز الكامل
+    (``http%3A%2F%2F...``) يجعل بعض صور Enigma2 لا تتعرف على الرابط.
+    المسافات وأسطر جديدة فقط تُنظَّف/تُرمَّز لأنها غير صالحة في المرجع.
+    """
+    text = normalize_stream_url(url).replace("\r", "").replace("\n", "")
+    return text.replace(" ", "%20").replace(":", "%3a")
 
 
 def _safe_header_value(value: Any) -> str:
@@ -299,8 +322,9 @@ def _collect_headers(headers: Optional[Dict[str, str]],
 
 
 def _escape_service_name(name: Optional[str]) -> str:
-    text = (name or "").replace("\r", " ").replace("\n", " ").replace(":", " ").strip()
-    return quote(text, safe="")
+    """اسم مقروء في المرجع؛ تُستبدل فواصل الحقول فقط بمسافة."""
+    return (name or "").replace("\r", " ").replace("\n", " ") \
+        .replace(":", " ").replace("|", " ").strip()
 
 
 def build_service_reference(url: str, *, name: str = "", mode: Union[str, PlayerMode, None] = None,
@@ -311,16 +335,16 @@ def build_service_reference(url: str, *, name: str = "", mode: Union[str, Player
     بناء سلسلة `eServiceReference`:
     `TYPE:0:1:0:0:0:0:0:0:0:ESCAPED_URL:NAME`.
 
-    مع `inline_headers=True` تُلحَق الترويسات بنمط Kodi قبل التهريب (`url|K=V&K=V`).
+    مع `inline_headers=True` تُلحَق الترويسات بنمط Kodi (`url|K=V&K=V`)
+    فقط عند نوع الخدمة 5002؛ غير ذلك تُهمل حتى لا يفسد رابط 4097.
     """
     base_url = normalize_stream_url(url)
     hdrs = _collect_headers(headers, user_agent=user_agent, referer=referer)
-    if inline_headers and hdrs:
-        ref_url = append_headers_to_url(base_url, hdrs)
-    else:
-        ref_url = base_url
-    stype = service_type_for(mode, service_type)
-    escaped = escape_service_url(ref_url, safe="|" if inline_headers else "")
+    stype = service_type_for(mode, service_type, headers=hdrs if inline_headers else None)
+    # الترويسات inline صيغة exteplayer3 فقط؛ تمريرها لمشغل النظام يكسر الرابط.
+    use_inline = bool(inline_headers and hdrs and stype == EXTEPLAYER3_SERVICE_TYPE)
+    ref_url = append_headers_to_url(base_url, hdrs) if use_inline else base_url
+    escaped = escape_service_url(ref_url)
     escaped_name = _escape_service_name(name)
     return "%d:0:1:0:0:0:0:0:0:0:%s:%s" % (stype, escaped, escaped_name)
 
@@ -329,7 +353,9 @@ def service_reference_with_headers(url: str, headers: Optional[Dict[str, str]], 
                                    name: str = "", mode: Union[str, PlayerMode, None] = None,
                                    service_type: Optional[int] = None,
                                    user_agent: Optional[str] = None, referer: Optional[str] = None) -> str:
-    """مرجع خدمة مع تمرير الترويسات بأسلوب Kodi."""
+    """مرجع خدمة مع تمرير الترويسات بأسلوب Kodi (5002 ما لم يُحدَّد غيره)."""
+    if mode is None and service_type is None:
+        mode = PlayerMode.EXTEPLAYER3
     return build_service_reference(url, name=name, mode=mode, service_type=service_type,
                                    headers=headers, inline_headers=True,
                                    user_agent=user_agent, referer=referer)
@@ -367,8 +393,8 @@ def make_playback(url: str, *, name: str = "", headers: Optional[Dict[str, str]]
                   **_: Any) -> StreamPlayback:
     """بناء `StreamPlayback` من رابط + خيارات."""
     hdrs = _collect_headers(headers, user_agent=user_agent, referer=referer)
-    pm = resolve_player_mode(mode)
-    stype = service_type_for(pm, service_type)
+    pm = resolve_player_mode(mode, headers=hdrs)
+    stype = service_type_for(pm, service_type, headers=hdrs)
     return StreamPlayback(
         url=normalize_stream_url(url), name=name, headers=hdrs, mode=pm, service_type=stype,
         subtitles=list(subtitles or []), extra=dict(extra or {}),
@@ -431,10 +457,29 @@ def play(session: Any, playback: Union[StreamPlayback, str], *, use_headers_refe
     """
     if isinstance(playback, str):
         playback = make_playback(playback)
+    if stalker_provider is not None and not playback.url:
+        resolve = getattr(stalker_provider, "resolve_stream_url", None)
+        if callable(resolve):
+            try:
+                resolved = resolve(playback)
+            except Exception:  # noqa: BLE001
+                resolved = None
+            if resolved:
+                playback = make_playback(str(resolved), name=playback.name,
+                                         headers=playback.headers, mode=playback.mode)
+    # الترويسات inline مع 5002 فقط؛ use_headers_reference لا يكسر 4097.
+    inline = bool(playback.headers and playback.service_type == EXTEPLAYER3_SERVICE_TYPE)
     ref = enigma_service_reference(
         playback.url, name=playback.name, mode=playback.mode, service_type=playback.service_type,
-        headers=playback.headers, inline_headers=use_headers_reference,
+        headers=playback.headers, inline_headers=inline,
     )
+    valid = getattr(ref, "valid", None)
+    if callable(valid):
+        try:
+            if not valid():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
     try:
         nav = session.nav  # type: ignore[attr-defined]
         nav.playService(ref)

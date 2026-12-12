@@ -39,6 +39,81 @@ def _try(fn, *a, **k):
         return None
 
 
+# ---------------------------------------------------------------------------
+# سجلّ خدمة بدأتها الإضافة (لإيقافها/استعادة السابقة عند الخروج النهائي)
+# ---------------------------------------------------------------------------
+_PLAYBACK_STATE: Dict[str, Any] = {
+    "active": False, "managed_by_movieplayer": False,
+    "previous_ref": None, "current_ref": None, "session": None,
+}
+
+
+def _ref_key(ref: Any) -> str:
+    if ref is None:
+        return ""
+    for attr in ("toString", "getPath"):
+        fn = getattr(ref, attr, None)
+        if callable(fn):
+            try:
+                return str(fn())
+            except Exception:  # noqa: BLE001 - جرّب الطريقة التالية
+                continue
+    return str(ref)
+
+
+def note_playback_started(session: Any, previous_ref: Any, current_ref: Any,
+                          *, managed_by_movieplayer: bool) -> None:
+    _PLAYBACK_STATE.update({
+        "active": True, "managed_by_movieplayer": bool(managed_by_movieplayer),
+        "previous_ref": previous_ref, "current_ref": current_ref, "session": session,
+    })
+
+
+def note_playback_stopped() -> None:
+    _PLAYBACK_STATE.update({
+        "active": False, "managed_by_movieplayer": False,
+        "previous_ref": None, "current_ref": None, "session": None,
+    })
+
+
+def playback_state() -> Dict[str, Any]:
+    return dict(_PLAYBACK_STATE)
+
+
+def stop_unmanaged_playback(session: Any = None) -> bool:
+    """إيقاف خدمة بدأتها الإضافة بلا MoviePlayer واستعادة الخدمة السابقة.
+
+    إن كان MoviePlayer يدير التشغيل لا نلمس شيئاً؛ إغلاقه القياسي يستعيد
+    الخدمة السابقة ويرجع لقائمة القنوات.
+    """
+    if not _PLAYBACK_STATE.get("active") or _PLAYBACK_STATE.get("managed_by_movieplayer"):
+        return False
+    sess = session or _PLAYBACK_STATE.get("session")
+    nav = getattr(sess, "nav", None) if sess is not None else None
+    previous = _PLAYBACK_STATE.get("previous_ref")
+    current = _PLAYBACK_STATE.get("current_ref")
+    note_playback_stopped()
+    if nav is None:
+        return False
+    try:
+        now = None
+        getter = getattr(nav, "getCurrentlyPlayingServiceReference", None)
+        if callable(getter):
+            now = getter()
+        # لا نوقف خدمة لم نبدأها (غيّرها المستخدم/النظام بعدنا)
+        if now is not None and current is not None and _ref_key(now) != _ref_key(current):
+            return False
+        if previous is not None:
+            if now is None or _ref_key(now) != _ref_key(previous):
+                nav.playService(previous)
+        elif callable(getattr(nav, "stopService", None)):
+            nav.stopService()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log_exception("stop_unmanaged_playback", exc)
+        return False
+
+
 class SafeScreen(Screen):  # type: ignore[misc,valid-type]
     """شاشة Enigma2 آمنة؛ تعمل كـ object خارج Enigma2."""
 
@@ -52,6 +127,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self.model: Dict[str, Any] = {}
         self._background_threads: List[threading.Thread] = []
         self._ui_timers: List[Any] = []
+        self._closed = False
+        self._closing = False
+        self._background_generation = 0
         self.last_message: str = ""
         self._enigma = ENIGMA2_AVAILABLE and session is not None
         if ENIGMA2_AVAILABLE:
@@ -61,8 +139,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 log_exception("SafeScreen.Screen.__init__:%s" % self.__class__.__name__, exc)
                 self._enigma = False
                 raise
-        else:
-            append_log("SafeScreen.__init__", "ENIGMA2_AVAILABLE=False; running headless for %s" % self.__class__.__name__)
         _install_action_map(self)
         self._apply_skin()
 
@@ -74,12 +150,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         try:
             xml = self.load_skin_xml()
             if not xml:
-                append_log("_apply_skin", "no XML for %s skin_name=%r" % (self.__class__.__name__, self.skin_name))
                 return
 
             cleaned = _clean_skin_xml(xml)
             if not cleaned:
-                append_log("_apply_skin", "empty XML for %s" % self.__class__.__name__)
                 return
 
             class_name = self.__class__.__name__
@@ -88,8 +162,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             self.skinName = skin_name  # type: ignore[attr-defined]
             self.skin = cleaned  # type: ignore[attr-defined]
             self.skin_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skin_fhd") + os.sep  # type: ignore[attr-defined]
-            _ensure_components(self, cleaned)
-            append_log("_apply_skin", "loaded %s skinName=%s bytes=%d" % (class_name, skin_name, len(cleaned)))
+            self.skin = _ensure_components(self, cleaned)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001
             log_exception("_apply_skin:%s" % self.__class__.__name__, exc)
             # Skin failure مسجّل؛ لا نُخفي خطأ بصمت. screen guard في main سيعرض MessageBox.
@@ -111,15 +184,28 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             return None
 
     # ------------------------------------------------------------------
+    @property
+    def is_closed(self) -> bool:
+        return bool(getattr(self, "_closed", False) or getattr(self, "_closing", False))
+
     def set_title(self, title: str) -> None:
         self.title_text = title
-        if ENIGMA2_AVAILABLE:
+        if ENIGMA2_AVAILABLE and not self.is_closed:
             _try(self.setTitle, title)  # type: ignore[attr-defined]
 
     def set_items(self, items: List[Any]) -> None:
+        if _screen_gone(self):
+            return None  # لا رسم بعد الإغلاق (callback متأخر)
         try:
+            # Cache: نفس قائمة الصفوف (قائمة كبيرة) لا تُعاد صياغتها/رسمها
+            if items is getattr(self, "_last_items_source", None) and getattr(self, "_last_rendered", None) is not None:
+                return None
             self.items = list(items)
-            rendered = [_item_text(item) for item in self.items]
+            # MenuList/eListboxPythonStringContent يتوقع قائمة tuples؛
+            # تمرير strings خام قد ينهار في طبقة C++ على بعض الصور.
+            rendered = [(_item_text(item),) for item in self.items]
+            self._last_items_source = items
+            self._last_rendered = rendered
             if ENIGMA2_AVAILABLE:
                 try:
                     lst = self["list"]  # type: ignore[index]
@@ -148,7 +234,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
     def key_ok(self) -> Any:
         """OK؛ كل شاشة يمكنها إعادة تعريفه. handler حقيقي + حماية."""
         try:
-            append_log("ActionMap.ok", "key_ok base handler on %s" % self.__class__.__name__)
             refresh = getattr(self, "refresh", None)
             if callable(refresh):
                 return refresh()
@@ -157,29 +242,80 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                           session=getattr(self, "session", None))
         return None
 
-    def key_cancel(self) -> Any:
-        """EXIT/Cancel؛ `Screen.close(self, *retval)` مرة واحدة + logs؛ لا fallbacks تضاعف close."""
-        try:
-            if getattr(self, "_closing", False):
-                append_log("key_cancel", "already closing; skipped duplicate on %s" % self.__class__.__name__)
-                return None
-            if getattr(self, "_closed", False):
-                append_log("key_cancel", "already closed; skipped duplicate on %s" % self.__class__.__name__)
-                return None
-            self._closing = True
-            append_log("key_cancel", "Screen.close(self) called on %s" % self.__class__.__name__)
-            close = getattr(self, "close", None)
-            if callable(close):
-                return close()          # `Screen.close(self)`; one close only
+    def close(self, *retval: Any) -> Any:
+        """إغلاق نظيف مرة واحدة: إيقاف المؤقّتات وإبطال callbacks المعلقة.
+
+        هذا هو خط الدفاع ضد تجميد الخروج: أي eTimer/callback خلفية يصل
+        بعد الإغلاق يجد `_closed` فيُهمل، وActionMap يُعطَّل فلا يحجب
+        أزرار النظام، و`Screen.close` يُستدعى مرة واحدة فقط. إن فشل
+        الإغلاق تُصفَّر الأعلام حتى يمكن إعادة المحاولة بدل التعليق.
+        """
+        if getattr(self, "_closed", False) or getattr(self, "_closing", False):
             return None
+        self._closing = True
+        self._background_generation = getattr(self, "_background_generation", 0) + 1
+        self._stop_ui_timers()
+        self._disable_action_map()
+        try:
+            hook = getattr(self, "_on_close", None)
+            if callable(hook):
+                hook()
+        except Exception as exc:  # noqa: BLE001 - خطاف الإغلاق لا يمنع الإغلاق
+            log_exception("SafeScreen._on_close:%s" % self.__class__.__name__, exc)
+        try:
+            if ENIGMA2_AVAILABLE:
+                result = super().close(*retval)  # type: ignore[misc]
+            else:
+                result = None
+        except Exception:
+            self._closing = False
+            self._closed = False
+            raise
+        self._closed = True
+        self._closing = False
+        append_log("screen.close", self.__class__.__name__)
+        return result
+
+    def _stop_ui_timers(self) -> None:
+        timers = list(getattr(self, "_ui_timers", []) or [])
+        self._ui_timers = []
+        for timer in timers:
+            stop = getattr(timer, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as exc:  # noqa: BLE001
+                    log_exception("SafeScreen timer stop", exc)
+
+    def _disable_action_map(self) -> None:
+        try:
+            actions = self["actions"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا ActionMap خارج Enigma2
+            return
+        set_enabled = getattr(actions, "setEnabled", None)
+        if callable(set_enabled):
+            try:
+                set_enabled(False)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("SafeScreen ActionMap disable", exc)
+
+    def key_cancel(self) -> Any:
+        """EXIT/Cancel؛ إغلاق واحد نظيف، وفشله لا يعلّق الشاشة."""
+        if getattr(self, "_closed", False) or getattr(self, "_closing", False):
+            return None
+        try:
+            result = self.close()
+            # close مُستبدَل في اختبارات/صور قديمة قد لا يضع العلم؛ النجاح يعني مغلقة
+            self._closed = True
+            return result
         except Exception as exc:  # noqa: BLE001
-            # لا نفتح شاشات؛ لا session.close fallback؛ لا MessageBox يزادد close. الخطأ يُسجّل فقط.
+            self._closing = False
+            self._closed = False
             log_exception("key_cancel:%s" % self.__class__.__name__, exc)
             return None
 
     def key_red(self) -> Any:
         try:
-            append_log("ActionMap.red", self.__class__.__name__)
             handler = getattr(self, "handle_red", None)
             if callable(handler):
                 return handler()
@@ -189,7 +325,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def key_green(self) -> Any:
         try:
-            append_log("ActionMap.green", self.__class__.__name__)
             handler = getattr(self, "handle_green", None)
             if callable(handler):
                 return handler()
@@ -199,7 +334,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def key_yellow(self) -> Any:
         try:
-            append_log("ActionMap.yellow", self.__class__.__name__)
             handler = getattr(self, "handle_yellow", None)
             if callable(handler):
                 return handler()
@@ -209,7 +343,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def key_blue(self) -> Any:
         try:
-            append_log("ActionMap.blue", self.__class__.__name__)
             handler = getattr(self, "handle_blue", None)
             if callable(handler):
                 return handler()
@@ -219,7 +352,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def key_menu(self) -> Any:
         try:
-            append_log("ActionMap.menu", self.__class__.__name__)
             handler = getattr(self, "handle_menu", None)
             if callable(handler):
                 return handler()
@@ -229,7 +361,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def key_info(self) -> Any:
         try:
-            append_log("ActionMap.info", self.__class__.__name__)
             handler = getattr(self, "handle_info", None)
             if callable(handler):
                 return handler()
@@ -251,7 +382,6 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def _key_direction(self, direction: str) -> Any:
         try:
-            append_log("ActionMap.direction", "key_%s on %s" % (direction, self.__class__.__name__))
             handler = getattr(self, "handle_" + direction, None)
             if callable(handler):
                 return handler()
@@ -295,7 +425,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
     wait_idle = join_background
 
     def show_message(self, title: str, text: str) -> bool:
-        """رسالة منقّحة للمستخدم؛ تُحفظ في `last_message` وتُعرض إن أمكن."""
+        """رسالة منقّحة للمستخدم؛ لا شيء يُعرض بعد إغلاق الشاشة."""
+        if _screen_gone(self):
+            return False
         self.last_message = redact_text("%s\n%s" % (title, text)) if title else redact_text(text)
         return show_message(getattr(self, "session", None), title, text)
 
@@ -318,8 +450,18 @@ def show_message(session: Any, title: str, text: str) -> bool:
         return False
 
 
+def _screen_gone(screen: Any) -> bool:
+    return bool(getattr(screen, "_closed", False) or getattr(screen, "_closing", False))
+
+
 def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
-    """تسليم callback إلى خيط واجهة Enigma2 عبر eTimer إن توفر."""
+    """تسليم callback إلى خيط واجهة Enigma2 عبر eTimer إن توفر.
+
+    المؤقّت مسجّل في الشاشة ليُوقف عند إغلاقها، والتسليم نفسه يفحص
+    الإغلاق مرة أخرى قبل التنفيذ.
+    """
+    if _screen_gone(screen):
+        return True  # مُهمل عمداً؛ لا مؤقّت جديد لشاشة ميتة
     try:
         from enigma import eTimer  # type: ignore
     except Exception as exc:  # noqa: BLE001
@@ -328,7 +470,15 @@ def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
         return False
     try:
         timer = eTimer()
-        timer.timeout.connect(deliver)
+
+        def _fire() -> None:
+            timers = getattr(screen, "_ui_timers", None)
+            if isinstance(timers, list) and timer in timers:
+                timers.remove(timer)
+            if not _screen_gone(screen):
+                deliver()
+
+        timer.timeout.connect(_fire)
         timers = getattr(screen, "_ui_timers", None)
         if isinstance(timers, list):
             timers.append(timer)  # منع جمع القمامة قبل الإطلاق
@@ -345,7 +495,12 @@ def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
 def run_background(screen: Any, work: Callable[[], Any],
                    on_done: Callable[[Any, Optional[BaseException]], None],
                    executor: Any = None) -> Any:
-    """تنفيذ `work` في الخلفية (لا على خيط الواجهة) ثم إشعار `on_done`."""
+    """تنفيذ `work` في الخلفية (لا على خيط الواجهة) ثم إشعار `on_done`.
+
+    إن أُغلقت الشاشة أثناء العمل يُهمل الإشعار تماماً: لا refresh ولا
+    MessageBox ولا لمس لمكوّنات شاشة ميتة (سبب تجميد عند الخروج).
+    """
+    generation = getattr(screen, "_background_generation", 0)
 
     def job() -> None:
         try:
@@ -354,11 +509,14 @@ def run_background(screen: Any, work: Callable[[], Any],
             result, exc = None, err
 
         def deliver() -> None:
+            if _screen_gone(screen) or getattr(screen, "_background_generation", 0) != generation:
+                return
             try:
                 on_done(result, exc)
             except Exception as done_exc:  # noqa: BLE001
                 log_exception("run_background on_done:%s" % screen.__class__.__name__, done_exc,
-                              show_message=True, session=getattr(screen, "session", None))
+                              show_message=not _screen_gone(screen),
+                              session=getattr(screen, "session", None))
 
         if not _deliver_on_ui_thread(screen, deliver):
             deliver()
@@ -378,24 +536,17 @@ def run_background(screen: Any, work: Callable[[], Any],
 
 
 def _dispatch_key(screen: Any, key: str) -> Any:
-    handler_name = "key_" + key
-    append_log("ActionMap", "before key=%s screen=%s handler_name=%s" % (key, screen.__class__.__name__, handler_name))
-    try:
-        handler = getattr(screen, handler_name, None)
-    except Exception as exc:  # noqa: BLE001
-        log_exception("ActionMap.getattr.%s:%s" % (key, screen.__class__.__name__), exc,
-                      show_message=True, session=getattr(screen, "session", None))
+    """توجيه زر لمعالجه؛ بلا تسجيل لكل ضغطة، ولا شيء بعد الإغلاق."""
+    if _screen_gone(screen):
         return None
-    append_log("ActionMap", "key=%s screen=%s handler=%s callable=%s" % (
-        key, screen.__class__.__name__, handler_name if handler else "none", callable(handler)))
+    handler = getattr(screen, "key_" + key, None)
     if not callable(handler):
         return None
     try:
-        result = handler()
-        append_log("ActionMap", "after key=%s screen=%s result=%r" % (key, screen.__class__.__name__, result))
-        return result
+        return handler()
     except Exception as exc:  # noqa: BLE001
-        log_exception("ActionMap.%s:%s" % (key, screen.__class__.__name__), exc, show_message=True,
+        log_exception("ActionMap.%s:%s" % (key, screen.__class__.__name__), exc,
+                      show_message=not _screen_gone(screen),
                       session=getattr(screen, "session", None))
         return None
 
@@ -415,10 +566,11 @@ def _install_action_map(screen: Any) -> None:
         action_map = ActionMap(
             ["OkCancelActions", "DirectionActions", "ColorActions", "MenuActions", "InfoActions"],
             actions,
+            # prio=0 قياسي لشاشات الإضافات؛ يُعطَّل الخريطة عند الإغلاق
+            # فلا تحجب أزرار النظام بعد الخروج من الإضافة.
             prio=0,
         )
         screen["actions"] = action_map
-        append_log("ActionMap", "installed for %s keys=%s" % (screen.__class__.__name__, ",".join(keys)))
     except Exception as exc:  # noqa: BLE001
         log_exception("ActionMap install:%s" % screen.__class__.__name__, exc)
 
@@ -435,12 +587,11 @@ def _clean_skin_xml(xml: str) -> str:
 
 def _set_component_text(screen: Any, name: str, value: Any) -> None:
     """تعيين نص Label/StaticText/ScrollLabel إن وُجد، بحماية كاملة."""
-    if not ENIGMA2_AVAILABLE:
+    if not ENIGMA2_AVAILABLE or _screen_gone(screen):
         return
     try:
         component = screen[name]
-    except Exception as exc:  # noqa: BLE001
-        log_exception("_set_component_text component=%s" % name, exc)
+    except Exception:  # noqa: BLE001 - مكوّن غير موجود في هذا السكين
         return
     try:
         setter = getattr(component, "setText", None)
@@ -473,17 +624,22 @@ def _item_text(item: Any) -> str:
     return redact_text(item)
 
 
-def _ensure_components(screen: Any, xml: str) -> None:
-    """إنشاء components المطلوبة قبل `readSkin` حتى لا تظهر SkinError صامتة."""
+def _ensure_components(screen: Any, xml: str) -> str:
+    """إنشاء components المطلوبة قبل `readSkin` حتى لا تظهر SkinError.
+
+    أي widget تعذّر إنشاء مكوّنه يُحذف من XML المعاد بدل ترك السكين
+    يشير لمكوّن غير موجود (SkinError قد يُسقط Enigma2 عند العرض).
+    """
     try:
         import xml.etree.ElementTree as ET
 
         root = ET.fromstring(xml)
     except Exception as exc:  # noqa: BLE001
         log_exception("_ensure_components XML parse", exc)
-        return
+        return xml
 
-    for widget in root.findall("widget"):
+    changed = False
+    for widget in list(root.findall("widget")):
         name = widget.attrib.get("name")
         if not name or widget.attrib.get("source"):
             continue
@@ -518,8 +674,16 @@ def _ensure_components(screen: Any, xml: str) -> None:
         if component is not None:
             _try(screen.__setitem__, name, component)
         else:
-            append_log("_ensure_components", "no component created for name=%r" % name)
+            root.remove(widget)
+            changed = True
+    if changed:
+        try:
+            return ET.tostring(root, encoding="unicode")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("_ensure_components serialize", exc)
+    return xml
 
 
 __all__ = ["SafeScreen", "ENIGMA2_AVAILABLE", "_set_component_text",
-           "run_background", "show_message"]
+           "run_background", "show_message", "note_playback_started",
+           "note_playback_stopped", "playback_state", "stop_unmanaged_playback"]

@@ -199,8 +199,10 @@ class TestMenuListWithoutInvalidate(unittest.TestCase):
 
         self.assertIsNotNone(menu_list.received)
         self.assertEqual(len(menu_list.received), 2)
-        self.assertIn("قناة", menu_list.received[0])
-        self.assertEqual(menu_list.received[1], "plain")
+        # MenuList يتوقع tuples لا strings خام (حماية طبقة C++)
+        self.assertIsInstance(menu_list.received[0], tuple)
+        self.assertIn("قناة", menu_list.received[0][0])
+        self.assertEqual(menu_list.received[1], ("plain",))
         self.assertFalse(hasattr(menu_list, "invalidate"))
 
 
@@ -344,7 +346,8 @@ class TestEnigma2ActionCoverage(unittest.TestCase):
         old_enigma = base_screen.ENIGMA2_AVAILABLE
         base_screen.ENIGMA2_AVAILABLE = True
         try:
-            for key in ("ok", "cancel", "red", "green", "yellow", "blue", "menu", "info", "up", "down", "left", "right"):
+            # cancel أخيراً: بعد الإغلاق لا تُنفَّذ بقية الأزرار
+            for key in ("ok", "red", "green", "yellow", "blue", "menu", "info", "up", "down", "left", "right", "cancel"):
                 handler = getattr(scr, "key_" + key)
                 handler()
         finally:

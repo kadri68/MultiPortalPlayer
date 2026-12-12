@@ -23,7 +23,7 @@ try:
     from ..m3u_auto import ARABIC_M3U_URL, arabic_m3u_source
     from ..player.resume import ResumeManager
     from ..redact import mask_secret, redact_text, safe_url_label
-    from .base_screen import SafeScreen, _set_component_text
+    from .base_screen import SafeScreen, _set_component_text, stop_unmanaged_playback
     from .crash_logger import log_exception
 except ImportError:  # pragma: no cover
     from models import Favorite, FavoriteKind, Source  # type: ignore
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover
     from m3u_auto import ARABIC_M3U_URL, arabic_m3u_source  # type: ignore
     from player.resume import ResumeManager  # type: ignore
     from redact import mask_secret, redact_text, safe_url_label  # type: ignore
-    from ui.base_screen import SafeScreen, _set_component_text  # type: ignore
+    from ui.base_screen import SafeScreen, _set_component_text, stop_unmanaged_playback  # type: ignore
     from ui.crash_logger import log_exception  # type: ignore
 
 SKIN_NAME = "portal_fhd.xml"
@@ -266,7 +266,13 @@ class PortalScreen(SafeScreen):
                     "total_source_count": 0, "favorites": [], "actions": [],
                     "error": redact_text(str(exc))}
 
+    def _on_close(self) -> None:
+        """الخروج النهائي: إيقاف خدمة بدأتها الإضافة بلا MoviePlayer واستعادة السابقة."""
+        stop_unmanaged_playback(getattr(self, "session", None))
+
     def refresh(self) -> Dict[str, Any]:
+        if self.is_closed:
+            return self.model
         try:
             self.model = self.build_model()
             rows = list(self.model["sources"])
@@ -399,7 +405,7 @@ class PortalScreen(SafeScreen):
                 try:
                     from Screens.VirtualKeyBoard import VirtualKeyBoard  # type: ignore
                     self.session.openWithCallback(  # type: ignore[attr-defined]
-                        lambda value: self.key_green(value or ""),
+                        lambda value: None if self.is_closed else self.key_green(value or ""),
                         VirtualKeyBoard, title="بحث بالاسم", text=self.search_text)
                     return None
                 except Exception as exc:  # noqa: BLE001
