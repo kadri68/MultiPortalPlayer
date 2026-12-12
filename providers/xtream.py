@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import quote
 
@@ -21,13 +22,13 @@ try:
     from ..models import Source, SourceType
     from .base import BaseProvider
     from .errors import AuthenticationError, NotFoundError, ParseError, ProviderError
-    from .http_client import request as http_request
+    from .http_client import DEFAULT_MAX_BYTES, request as http_request
     from .media import Category, Episode, MediaItem, MediaKind, Season, Series
 except ImportError:  # pragma: no cover
     from models import Source, SourceType  # type: ignore
     from providers.base import BaseProvider  # type: ignore
     from providers.errors import AuthenticationError, NotFoundError, ParseError, ProviderError  # type: ignore
-    from providers.http_client import request as http_request  # type: ignore
+    from providers.http_client import DEFAULT_MAX_BYTES, request as http_request  # type: ignore
     from providers.media import Category, Episode, MediaItem, MediaKind, Season, Series  # type: ignore
 
 __all__ = ["XtreamProvider"]
@@ -48,6 +49,23 @@ def _first(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
+_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+
+
+def _safe_extension(value: Any, default: str = "mp4") -> str:
+    """تنقية container_extension: أحرف/أرقام فقط (لا مسارات ولا نقاط).
+
+    أي قيمة غير مطابقة كلياً (مثل ``mp4/../../x``) تسقط للافتراضي الآمن
+    بدل ترقيعها، حتى لا تُبنى روابط بث بمسار مُتلاعب به.
+    """
+    text = _s(value)
+    if text:
+        text = text.lstrip(".")
+        if _EXT_RE.match(text):
+            return text
+    return default
+
+
 class XtreamProvider(BaseProvider):
     """مزوّد Xtream Codes."""
 
@@ -56,9 +74,11 @@ class XtreamProvider(BaseProvider):
     def __init__(self, source: Source, *, timeout: float = 15.0, retries: int = 2,
                  user_agent: Optional[str] = None, verify_tls: bool = True,
                  headers: Optional[Dict[str, str]] = None,
-                 live_extension: str = "ts") -> None:
+                 live_extension: str = "ts",
+                 max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         super().__init__(source, timeout=timeout, retries=retries,
-                         user_agent=user_agent, verify_tls=verify_tls, headers=headers)
+                         user_agent=user_agent, verify_tls=verify_tls, headers=headers,
+                         max_bytes=max_bytes)
         server = _s(source.url) or _s(source.portal)
         if not server:
             raise ProviderError("Xtream: server/url مطلوب", provider=self.provider_type)
@@ -67,7 +87,7 @@ class XtreamProvider(BaseProvider):
         self.password = _s(source.password)
         if not self.username or not self.password:
             raise AuthenticationError("Xtream: username و password مطلوبان", provider=self.provider_type)
-        self.live_extension = (live_extension or "ts").lstrip(".")
+        self.live_extension = _safe_extension(live_extension, "ts")
         self.api_url = self.server + "/player_api.php"
         self._account_cache: Optional[Dict[str, Any]] = None
 
@@ -95,18 +115,35 @@ class XtreamProvider(BaseProvider):
     # مصادقة / معلومات
     # ------------------------------------------------------------------
     def account(self, *, refresh: bool = False) -> Dict[str, Any]:
-        """معلومات الخادم + الحساب. يتحقق من المصادقة."""
+        """معلومات الخادم + الحساب. يتحقق من المصادقة بصرامة.
+
+        نجاح المصادقة يتطلب: ``user_info`` قاموساً، و``auth == 1``
+        (يُقبل ``1`` و``"1"`` فقط)، و``status`` ليست
+        disabled/expired/banned. أي شكل آخر (غياب user_info، auth مفقود
+        أو 0 أو نص آخر) فشل مصادقة — لا نجاح كاذب.
+        """
         if self._account_cache is not None and not refresh:
             return self._account_cache
         data = self._api()
         if not isinstance(data, dict):
             raise ParseError("Xtream: شكل استجابة غير متوقع", provider=self.provider_type)
-        user = data.get("user_info") or {}
-        if isinstance(user, dict):
-            status = str(user.get("status", "")).strip().lower()
-            if user.get("auth") in (0, "0", False) or status in ("disabled", "banned", "expired"):
-                raise AuthenticationError("Xtream: الحساب غير مصرّح (auth=0/%s)" % status or "auth",
-                                          provider=self.provider_type)
+        user = data.get("user_info")
+        if not isinstance(user, dict):
+            raise AuthenticationError(
+                "Xtream: المصادقة فاشلة (لا توجد user_info صالحة)",
+                provider=self.provider_type)
+        status = str(user.get("status", "")).strip().lower()
+        if status in ("disabled", "expired", "banned"):
+            raise AuthenticationError(
+                "Xtream: الحساب غير مصرّح (status=%s)" % status,
+                provider=self.provider_type)
+        auth = user.get("auth")
+        auth_ok = (auth == 1 and not isinstance(auth, bool)) or \
+            (isinstance(auth, str) and auth.strip() == "1")
+        if not auth_ok:
+            raise AuthenticationError(
+                "Xtream: المصادقة فاشلة (auth غير مؤكد)",
+                provider=self.provider_type)
         self._account_cache = data
         return data
 
@@ -117,11 +154,13 @@ class XtreamProvider(BaseProvider):
 
     @property
     def server_info(self) -> Dict[str, Any]:
-        return self.account().get("server_info") or {}
+        info = self.account().get("server_info")
+        return info if isinstance(info, dict) else {}
 
     @property
     def user_info(self) -> Dict[str, Any]:
-        return self.account().get("user_info") or {}
+        info = self.account().get("user_info")
+        return info if isinstance(info, dict) else {}
 
     # ------------------------------------------------------------------
     # التصنيفات
@@ -192,7 +231,7 @@ class XtreamProvider(BaseProvider):
 
     def _vod_from_raw(self, x: Dict[str, Any]) -> MediaItem:
         sid = _s(_first(x, "stream_id", "id"))
-        ext = _s(_first(x, "container_extension", "extension")) or "mp4"
+        ext = _safe_extension(_first(x, "container_extension", "extension"))
         return MediaItem(
             id=sid or _s(x.get("name")) or "",
             name=_s(_first(x, "name", "title")) or "",
@@ -216,10 +255,21 @@ class XtreamProvider(BaseProvider):
         data = self._api("get_vod_info", vod_id=vod_id)
         if not isinstance(data, dict):
             raise NotFoundError("Xtream: VOD غير موجود %s" % vod_id, provider=self.provider_type)
-        info = data.get("info") or {}
-        movie = data.get("movie_data") or {}
+        info = data.get("info")
+        if info is None:
+            info = {}
+        if not isinstance(info, dict):
+            raise ParseError("Xtream: info في get_vod_info ليست قاموساً",
+                             provider=self.provider_type)
+        movie = data.get("movie_data")
+        if movie is None:
+            movie = {}
+        if not isinstance(movie, dict):
+            raise ParseError("Xtream: movie_data في get_vod_info ليست قاموساً",
+                             provider=self.provider_type)
         sid = _s(_first(movie, "stream_id", "id", default=vod_id))
-        ext = _s(_first(movie, "container_extension", "extension", default=_first(info, "container_extension", default="mp4"))) or "mp4"
+        ext = _safe_extension(_first(movie, "container_extension", "extension",
+                                     default=_first(info, "container_extension")))
         return MediaItem(
             id=sid or vod_id,
             name=_s(_first(info, "name", "title", default=_first(movie, "name"))) or "",
@@ -274,7 +324,12 @@ class XtreamProvider(BaseProvider):
         data = self._api("get_series_info", series_id=series_id)
         if not isinstance(data, dict):
             raise NotFoundError("Xtream: Series غير موجود %s" % series_id, provider=self.provider_type)
-        info = data.get("info") or {}
+        info = data.get("info")
+        if info is None:
+            info = {}
+        if not isinstance(info, dict):
+            raise ParseError("Xtream: info في get_series_info ليست قاموساً",
+                             provider=self.provider_type)
         episodes_raw = data.get("episodes") or {}
         seasons: List[Season] = []
         for season_key, eps in _iter_episodes(episodes_raw):
@@ -282,7 +337,8 @@ class XtreamProvider(BaseProvider):
             for e in _as_list(eps):
                 eid = _s(_first(e, "id", "episode_id", default=""))
                 season_num = _to_int(_first(e, "season", default=season_key))
-                ext = _s(_first(e, "container_extension", "extension")) or "mp4"
+                ext = _safe_extension(_first(e, "container_extension", "extension"))
+                ep_info = e.get("info") if isinstance(e.get("info"), dict) else {}
                 stream_id = _s(_first(e, "id", "stream_id", default=eid))
                 ep_list.append(Episode(
                     id=eid or stream_id or "",
@@ -293,10 +349,10 @@ class XtreamProvider(BaseProvider):
                     container_extension=ext,
                     stream_url=self.series_url(stream_id, ext=ext) if stream_id else None,
                     duration=_to_float(_first(e, "duration", "duration_secs",
-                                              default=_first(e.get("info") or {}, "duration"))),
-                    description=_s(_first(e, "plot", "description", default=_first(e.get("info") or {}, "plot"))),
-                    logo=_s(_first(e, "movie_image", "cover", default=_first(e.get("info") or {}, "movie_image"))),
-                    air_date=_s(_first(e, "air_date", "releasedate", default=_first(e.get("info") or {}, "releasedate"))),
+                                              default=_first(ep_info, "duration"))),
+                    description=_s(_first(e, "plot", "description", default=_first(ep_info, "plot"))),
+                    logo=_s(_first(e, "movie_image", "cover", default=_first(ep_info, "movie_image"))),
+                    air_date=_s(_first(e, "air_date", "releasedate", default=_first(ep_info, "releasedate"))),
                     extra=e,
                 ))
             ep_list.sort(key=lambda e: (e.season or 0, e.episode or 0))
@@ -326,21 +382,21 @@ class XtreamProvider(BaseProvider):
         return "%s/%s" % (quote(self.username or "", safe=""), quote(self.password or "", safe=""))
 
     def live_url(self, stream_id: str, ext: Optional[str] = None) -> str:
-        ext = (ext or self.live_extension or "ts").lstrip(".")
+        ext = _safe_extension(ext or self.live_extension, "ts")
         return "%s/live/%s/%s.%s" % (self.server, self._auth_path(), quote(str(stream_id), safe=""), ext)
 
     def vod_url(self, stream_id: str, ext: Optional[str] = None) -> str:
-        ext = (ext or "mp4").lstrip(".")
+        ext = _safe_extension(ext)
         return "%s/movie/%s/%s.%s" % (self.server, self._auth_path(), quote(str(stream_id), safe=""), ext)
 
     def series_url(self, stream_id: str, ext: Optional[str] = None) -> str:
-        ext = (ext or "mp4").lstrip(".")
+        ext = _safe_extension(ext)
         return "%s/series/%s/%s.%s" % (self.server, self._auth_path(), quote(str(stream_id), safe=""), ext)
 
     def live_url_legacy(self, stream_id: str, ext: Optional[str] = None) -> str:
         """صيغة قديمة `{server}/{user}/{pass}/{id}` (+ امتداد اختياري)."""
         base = "%s/%s/%s" % (self.server, self._auth_path(), quote(str(stream_id), safe=""))
-        return base + ("." + (ext or self.live_extension).lstrip(".") if ext else "")
+        return base + ("." + _safe_extension(ext, "ts") if ext else "")
 
 
 # ---------------------------------------------------------------------------
@@ -353,13 +409,28 @@ def _encode_query(query: Dict[str, Any]) -> str:
 
 
 def _as_list(data: Any) -> List[Dict[str, Any]]:
+    """قائمة عناصر من استجابة Xtream.
+
+    قاموس خطأ (``error``/``message`` بلا معرّف، أو ``user_info`` بمصادقة
+    فاشلة) يعيد قائمة فارغة — لا يُبنى منه عنصر وهمي واحد. قاموس مفرد
+    يُقبل فقط إن حمل مفاتيح عنصر حقيقي (معرّف/اسم/تصنيف).
+    """
     if isinstance(data, list):
         return [x for x in data if isinstance(x, dict)]
     if isinstance(data, dict):
         inner = data.get("data") or data.get("results") or data.get("items")
         if isinstance(inner, list):
             return [x for x in inner if isinstance(x, dict)]
-        return [data]
+        if data.get("error"):
+            return []
+        user = data.get("user_info")
+        if isinstance(user, dict) and user.get("auth") not in (1, "1"):
+            return []
+        item_keys = ("category_id", "category_name", "stream_id", "series_id",
+                     "id", "name", "title")
+        if any(data.get(k) not in (None, "") for k in item_keys):
+            return [data]
+        return []
     return []
 
 

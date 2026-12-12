@@ -2,9 +2,9 @@
 
 إضافة **Enigma2** متعددة المصادر مكتوبة بـ **Python**، مستوحاة من قدرات **MultiStalker Pro** ومطوّرة لتكون أكثر مرونة وقابلية للتوسع، **قابلة للنشر والتطوير المستمر على GitHub**. واجهات **FHD**، خيوط منفصلة للشبكة، معمارية نظيفة.
 
-- **الإصدار:** `1.0.8`
+- **الإصدار:** `1.1.0`
 - **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ لم يُختبر على جهاز حقيقي بعد)
-- **الاختبارات:** `python3 -m unittest discover -s tests` → **240 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
+- **الاختبارات:** `python3 -m unittest discover -s tests` → **353 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
 - **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: all` لـ VU+ Zero 4K؛ `ARCH=all` محمول)
 
 ---
@@ -73,13 +73,13 @@ MultiPortalPlayer/
 
 **أ) حزمة `.ipk`:**
 ```sh
-sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.0.8_all.ipk
+sh build_ipk.sh                       # ينتج dist/MultiPortalPlayer_1.1.0_all.ipk
 # انسخها للجهاز وثبّت:
-opkg install MultiPortalPlayer_1.0.8_all.ipk
+opkg install MultiPortalPlayer_1.1.0_all.ipk
 ```
 تُثبَّت في `/usr/lib/enigma2/python/Plugins/Extensions/MultiPortalPlayer`، ثم أعد تشغيل Enigma2 وافتح الإضافة من قائمة الإضافات. خصّص البناء:
 ```sh
-PACKAGE_NAME=MultiPortalPlayer VERSION=1.0.8 ARCH=all OUTPUT_DIR=dist sh build_ipk.sh
+PACKAGE_NAME=MultiPortalPlayer VERSION=1.1.0 ARCH=all OUTPUT_DIR=dist sh build_ipk.sh
 SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```
 
@@ -94,7 +94,7 @@ SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```sh
 python3 -m unittest discover -s tests -v
 ```
-**240 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`**. لا تُعدّل الملفات الموجودة.
+**353 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`**. لا تُعدّل الملفات الموجودة.
 
 ---
 
@@ -134,13 +134,54 @@ sources = load_sources("examples/sources.json")
 
 ---
 
-## مفتاح SubDL
+## مفتاح SubDL (من ملف TXT — لا مفتاح مدمج)
 
-مفتاح **SubDL** الافتراضي = `TnGKoIbM2DAwrw9IrYF3OYyMBRqBWr1y`. **قابل للتغيير/التجاوز** بثلاث طرق (الأولوية):
-1. `SubDLClient(api_key="...")` / `SubDLClient(api_key=None→الافتراضي)`.
-2. **`SubtitleSettings.subdl_api_key`** + `subdl_base_url` + `subdl_language` + `SubtitleSettingsStore` (ملف خارجي `subtitles.json`).
-3. **متغير البيئة `SUBDL_API_KEY`**.
-`SubDLClient.from_settings(settings)`؛ شاشة الترجمة `make_subdl` / `set_subdl_api_key`. **التحديث التلقائي:** `SubDLClient` يجلب عند كل بحث؛ `SubtitleSettingsStore.load()` يعيد قراءة الملف الخارجي.
+منذ 1.1.0 **لا يوجد أي مفتاح SubDL مدمج في الكود** (المفتاح القديم المنشور أُلغي ويجب عدم استعماله). ضع مفتاحك الخاص في ملف نصي بمجلد بيانات الإضافة على الجهاز:
+
+```
+/etc/enigma2/MultiPortalPlayer/subdl_key.txt
+```
+
+الصيغ المقبولة (تعليقات `#` مسموحة):
+
+```
+# مفتاحي الخاص
+YOUR_SUBDL_API_KEY
+```
+أو `SUBDL_API_KEY=YOUR_KEY` أو `api_key: YOUR_KEY`. تُقبل أيضاً أسماء `subdl.txt` و`api_key.txt` في نفس المجلد، ومتغيرا البيئة `SUBDL_API_KEY` و`SUBDL_API_KEY_FILE`. أولوية الحل: وسيط صريح في الكود > `SUBDL_API_KEY` > إعدادات الترجمة > ملف TXT. شاشة الترجمة تعرض حالة المفتاح مقنّعاً، وزر **GREEN** فيها يعيد قراءته من الملف. بدون مفتاح يظهر خطأ عربي واضح ولا يحدث أي طلب شبكي.
+
+## استيراد الحسابات من ملف TXT
+
+ضع ملفاً باسم `accounts.txt` (أو `sources.txt` / `portals.txt` / `xtream.txt` / `stalker.txt`) في مجلد البيانات `/etc/enigma2/MultiPortalPlayer/` أو أي ملف مصادر داخل مجلد `sources/` الفرعي، ثم اضغط **YELLOW** في شاشة البوابات لإعادة الاستيراد. إن لم توجد ملفات مصادر يُنشأ قالب `accounts.example.txt` (لا يُستورد) لتعديله وإعادة تسميته. سطر واحد لكل حساب، والتعليقات تبدأ بـ`#`:
+
+```
+# Xtream — صيغ متعددة
+http://host.example:8080/get.php?username=USER&password=PASS&type=m3u_plus
+host.example:8080|USER|PASS
+حسابي | http://host.example:8080 | USER | PASS
+name=Xtream, type=xtream, server=http://host.example, username=USER, password="كلمة سر بمسافات # وفواصل"
+# Stalker / Ministra
+http://portal.example/c|00:1A:79:XX:XX:XX
+00:1A:79:XX:XX:XX|http://portal.example/c
+بوابتي | http://portal.example/c | 00:1A:79:XX:XX:XX | TOKEN | 1
+# M3U
+http://x.example/list.m3u8
+```
+
+رابط `get.php`/`player_api.php` الحاوي username/password يُكتشف حساب Xtream لا قائمة M3U. الحقول الفارغة في صيغة `|` تحفظ مواضعها، والقيم المقتبسة في `key=value` تحفظ المسافات و`#` والفواصل. أمثلة كاملة في `examples/sources.txt`.
+
+## أزرار الواجهة (1.1.0)
+
+- **شاشة البوابات**: OK فتح المصدر (M3U/Xtream/Stalker — تحميل في خيط منفصل مع حالة تحميل)، RED مفضلة البوابة، GREEN بحث بالاسم، YELLOW إعادة استيراد ملفات TXT، BLUE الترجمة، MENU معلومات المطور، INFO تفاصيل آمنة (المضيف فقط).
+- **شاشة الوسائط**: GREEN تبديل التبويب (مباشر/أفلام/مسلسلات، تحميل كسول)، YELLOW تبديل التصنيف، OK تشغيل أو فتح حلقات مسلسل، Cancel رجوع من الحلقات، RED مفضلة العنصر، BLUE الترجمة، INFO تفاصيل منقّحة.
+- **شاشة الترجمة**: RED تفعيل/تعطيل، GREEN إعادة قراءة مفتاح SubDL من ملف TXT.
+
+## الأمان (1.1.0)
+
+- لا أسرار مدمجة؛ كلمات المرور والتوكنات والمفاتيح تُنقَّح من رسائل الأخطاء والسجلات والعرض على الشاشة (`redact.py`)، والقوائم تعرض `scheme://host:port` فقط.
+- الجلب يقبل http/https فقط وبسقوف حجم (64MB للقوائم والاستجابات، 10MB لملفات الإعدادات، حدود لترجمة ZIP).
+- مصادقة صارمة في Xtream وStalker (لا نجاح كاذب)، وترقيم Stalker يجلب كل الصفحات بسقف أمان، وغياب MAC صالح خطأ واضح.
+- ملفات التخزين والإعدادات تُكتب بصلاحيات `0600`، وبناء IPK يفشل عند غياب ملف مطلوب ولا يشحن ملفات شاردة.
 
 ---
 
@@ -203,7 +244,7 @@ python3 -m pip install -r simulation/requirements-screenshots.txt
 ```sh
 git clone https://github.com/<user>/MultiPortalPlayer.git
 cd MultiPortalPlayer
-python3 -m unittest discover -s tests      # تأكد 240 OK
+python3 -m unittest discover -s tests      # تأكد 353 OK
 # عدّل وحدة واحدة + أضف اختباراً، ثم commit
 git checkout -b feature/my-feature
 git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
@@ -218,24 +259,24 @@ git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature
 # 1) ارفع المشروع (إن لم يكن لديك مستودع)
 git init
 git add -A
-git commit -m "MultiPortalPlayer 1.0.8 — stages 1-4"
+git commit -m "MultiPortalPlayer 1.1.0 — stages 1-4"
 git remote add origin https://github.com/<user>/MultiPortalPlayer.git
 git branch -M main
 git push -u origin main
 
 # 2) شغّل الاختبارات وابنِ الحزمة
 python3 -m unittest discover -s tests
-VERSION=1.0.8 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.0.8_all.ipk
+VERSION=1.1.0 sh build_ipk.sh                       # dist/MultiPortalPlayer_1.1.0_all.ipk
 
 # 3) أنشئ tag وأصدر
-git tag -a v1.0.8 -m "MultiPortalPlayer 1.0.8"
-git push origin v1.0.8
+git tag -a v1.1.0 -m "MultiPortalPlayer 1.1.0"
+git push origin v1.1.0
 # GitHub CLI (اختياري):
-gh release create v1.0.8 dist/MultiPortalPlayer_1.0.8_all.ipk \
-   --title "MultiPortalPlayer 1.0.8" \
+gh release create v1.1.0 dist/MultiPortalPlayer_1.1.0_all.ipk \
+   --title "MultiPortalPlayer 1.1.0" \
    --notes "Stalker/Ministra + Xtream + M3U + JSON/TXT; favorites; resume; SubDL subtitles; advanced search; FHD UI; IPK."
 ```
-أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.0.8 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.0.8`. عدّل `VERSION` عند البناء و`CONTROL/control`.
+أو من واجهة GitHub: **Releases → Draft a new release → Tag v1.1.0 → Attach `.ipk`**. راجع `CONTROL/control` وتأكد أن `Version` يطابق `v1.1.0`. عدّل `VERSION` عند البناء و`CONTROL/control`.
 
 ---
 

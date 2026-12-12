@@ -26,9 +26,11 @@ from urllib.parse import quote
 try:
     from ..providers.media import MediaItem
     from ..providers.http_client import run_async
+    from ..redact import mask_secret, redact_text, redact_url
 except ImportError:  # pragma: no cover
     from providers.media import MediaItem  # type: ignore
     from providers.http_client import run_async  # type: ignore
+    from redact import mask_secret, redact_text, redact_url  # type: ignore
 
 __all__ = [
     "PlayerMode", "StreamPlayback", "PLAYER_SERVICE_TYPES",
@@ -85,6 +87,36 @@ PLAYER_SERVICE_TYPES.update({
 })
 
 
+_SECRET_HEADER_NAMES = {
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "api-key", "apikey", "x-auth-token", "auth-token",
+    "token", "password", "x-password",
+}
+
+
+def _redacted_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """ترويسات آمنة للعرض: قيم السرية منها مقنّعة، وغيرها منقّحة النص."""
+    out: Dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        if str(key).strip().lower() in _SECRET_HEADER_NAMES:
+            out[key] = mask_secret(value)
+        else:
+            out[key] = redact_text(value)
+    return out
+
+
+def _redacted_extra(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: (mask_secret(v)
+                    if str(k).strip().lower() in _SECRET_HEADER_NAMES
+                    else _redacted_extra(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redacted_extra(v) for v in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
+    return obj
+
+
 @dataclass
 class StreamPlayback:
     """تمثيل تشغيل جاهز."""
@@ -92,7 +124,8 @@ class StreamPlayback:
     name: str = ""
     headers: Dict[str, str] = field(default_factory=dict)
     mode: PlayerMode = PlayerMode.AUTO
-    service_type: int = SYSTEM_SERVICE_TYPE
+    # None = يُشتق من mode عند الإنشاء (حتى الإنشاء المباشر بلا make_playback).
+    service_type: Optional[int] = None
     service_reference: str = ""
     url_with_headers: str = ""
     service_reference_with_headers: str = ""
@@ -101,6 +134,10 @@ class StreamPlayback:
 
     def __post_init__(self) -> None:
         self.mode = PlayerMode.from_value(self.mode)
+        if self.service_type is None:
+            self.service_type = PLAYER_SERVICE_TYPES.get(self.mode, SYSTEM_SERVICE_TYPE)
+        else:
+            self.service_type = int(self.service_type)
         if not self.service_reference:
             self.service_reference = build_service_reference(
                 self.url, name=self.name, mode=self.mode, service_type=self.service_type, headers=None)
@@ -112,13 +149,29 @@ class StreamPlayback:
                 headers=self.headers, inline_headers=True)
 
     def to_dict(self) -> Dict[str, Any]:
+        """قاموس آمن للعرض/السجل/المحاكاة — ليس للتشغيل ولا لإعادة البناء.
+
+        الرابط منقّح (بيانات Xtream/التوكنات)، الترويسات السرية مقنّعة،
+        ومراجع الخدمة والرابط-مع-الترويسات تُبنى من النسخ المنقّحة حتى
+        لا يتسرب السر بصيغة مهربّة (percent-encoded).
+        """
+        safe_url = redact_url(self.url)
+        safe_headers = _redacted_headers(self.headers)
         return {
-            "url": self.url, "name": self.name, "headers": self.headers,
+            "url": safe_url, "name": redact_text(self.name),
+            "headers": safe_headers,
             "mode": self.mode.value, "service_type": self.service_type,
-            "service_reference": self.service_reference,
-            "url_with_headers": self.url_with_headers,
-            "service_reference_with_headers": self.service_reference_with_headers,
-            "subtitles": self.subtitles, "extra": self.extra,
+            "service_reference": build_service_reference(
+                safe_url, name=self.name, mode=self.mode,
+                service_type=self.service_type, headers=None),
+            "url_with_headers": (append_headers_to_url(safe_url, safe_headers)
+                                 if safe_headers else safe_url),
+            "service_reference_with_headers": build_service_reference(
+                safe_url, name=self.name, mode=self.mode,
+                service_type=self.service_type, headers=safe_headers,
+                inline_headers=True),
+            "subtitles": _redacted_extra(list(self.subtitles)),
+            "extra": _redacted_extra(dict(self.extra)),
         }
 
 

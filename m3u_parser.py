@@ -21,14 +21,18 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     from .models import Source, SourceType
+    from .redact import read_file_limited, read_limited, validate_http_url
 except ImportError:  # pragma: no cover
     from models import Source, SourceType  # type: ignore
+    from redact import read_file_limited, read_limited, validate_http_url  # type: ignore
 
 __all__ = [
     "M3UEntry", "M3UPlaylist", "HLSVariant", "M3UKind",
     "parse_m3u", "parse_m3u_file", "load_m3u", "to_sources",
-    "parse_extinf", "parse_attributes",
+    "parse_extinf", "parse_attributes", "MAX_M3U_BYTES",
 ]
+
+MAX_M3U_BYTES = 64 * 1024 * 1024
 
 _ATTR_RE = re.compile(r'([A-Za-z0-9_\-]+)\s*=\s*("(?:[^"]*)"|\'(?:[^\']*)\'|[^\s,]+)')
 _DURATION_RE = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*")
@@ -453,9 +457,8 @@ def _variant_from_attrs(attrs: Dict[str, str], url: str) -> HLSVariant:
 # ---------------------------------------------------------------------------
 
 def parse_m3u_file(path: Union[str, os.PathLike], encoding: str = "utf-8-sig") -> M3UPlaylist:
-    """قراءة ملف M3U/M3U8 محلي وتحليله."""
-    with open(os.fspath(path), "rb") as fh:
-        raw = fh.read()
+    """قراءة ملف M3U/M3U8 محلي (بحد 64MB) وتحليله."""
+    raw = read_file_limited(os.fspath(path), MAX_M3U_BYTES)
     try:
         text = raw.decode(encoding)
     except UnicodeDecodeError:
@@ -467,18 +470,18 @@ def load_m3u(url_or_path: str, timeout: float = 15.0, user_agent: Optional[str] 
     """
     تحميل قائمة M3U من ملف محلي أو رابط http(s) ثم تحليلها.
 
-    الطلبات الشبكية هنا متزامنة؛ على Enigma2 استدعِها من خيط منفصل
-    (طبقة المشغل تضمن عدم تجميد الواجهة في المرحلة اللاحقة).
+    الجلب الشبكي http/https فقط وبحد 64MB؛ أي مخطط آخر يُرفض.
+    الطلبات الشبكية هنا متزامنة؛ على Enigma2 استدعِها من خيط منفصل.
     """
     target = url_or_path.strip()
-    if re.match(r"^https?://", target, re.IGNORECASE):
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", target):
         import urllib.request
 
-        req = urllib.request.Request(target)
-        if user_agent:
-            req.add_header("User-Agent", user_agent)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-            raw = resp.read()
+        url = validate_http_url(target)
+        req = urllib.request.Request(url)
+        req.add_header("User-Agent", user_agent or "MultiPortalPlayer/1.0")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - مخطط مُتحقق منه
+            raw = read_limited(resp, MAX_M3U_BYTES)
         try:
             text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:

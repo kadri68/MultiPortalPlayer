@@ -223,5 +223,15 @@ class TestRobustness(unittest.TestCase):
                 json.load(fh)
 
 
+class TestFilePermissions(unittest.TestCase):
+    def test_storage_files_are_0600(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = Storage(d)
+            st.add_favorite(make_fav("k1"))
+            st.save_resume("movie:1", 120.0, duration_seconds=3600.0, force=True)
+            for path in (st.favorites_path, st.resume_path):
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(PROJECT_ROOT))
@@ -76,12 +77,19 @@ class TestDeveloperInfo(unittest.TestCase):
 
 
 class TestSubDLKey(unittest.TestCase):
-    def test_default_key(self):
-        self.assertEqual(SUBDL_DEFAULT_API_KEY, "TnGKoIbM2DAwrw9IrYF3OYyMBRqBWr1y")
-        c = SubDLClient(api_key=None, base_url="http://x")
-        self.assertEqual(c.api_key, SUBDL_DEFAULT_API_KEY)
-        c2 = SubDLClient(api_key="", base_url="http://x")
-        self.assertEqual(c2.api_key, SUBDL_DEFAULT_API_KEY)
+    def test_no_default_key(self):
+        self.assertEqual(SUBDL_DEFAULT_API_KEY, "")
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"MULTIPORTALPLAYER_DATA_DIR": d}, clear=False):
+            os.environ.pop("SUBDL_API_KEY", None)
+            os.environ.pop("SUBDL_API_KEY_FILE", None)
+            c = SubDLClient(api_key=None, base_url="http://x")
+            self.assertEqual(c.api_key, "")
+            c2 = SubDLClient(api_key="", base_url="http://x")
+            self.assertEqual(c2.api_key, "")
+            with self.assertRaises(Exception) as ctx:
+                c.search_subtitles(title="Film")
+            self.assertIn("subdl_key.txt", str(ctx.exception))
 
     def test_override_key(self):
         c = SubDLClient(api_key="MY_KEY", base_url="http://x")
@@ -107,9 +115,13 @@ class TestSubDLKey(unittest.TestCase):
         self.assertEqual(c.api_key, "CUSTOM")
         self.assertEqual(c.base_url, "http://subdl")
         self.assertEqual(c.language, "en")
-        # فارغ → الافتراضي
+        # فارغ وبلا env/ملف → لا مفتاح (لا يوجد مفتاح افتراضي مدمج)
         s2 = SubtitleSettings(subdl_api_key=None)
-        self.assertEqual(SubDLClient.from_settings(s2).api_key, SUBDL_DEFAULT_API_KEY)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"MULTIPORTALPLAYER_DATA_DIR": d}, clear=False):
+            os.environ.pop("SUBDL_API_KEY", None)
+            os.environ.pop("SUBDL_API_KEY_FILE", None)
+            self.assertEqual(SubDLClient.from_settings(s2).api_key, "")
 
     def test_subtitle_settings_store_external_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -130,11 +142,15 @@ class TestSubDLKey(unittest.TestCase):
 
     def test_subtitles_screen_make_subdl(self):
         from MultiPortalPlayer.ui.subtitles_screen import SubtitlesScreen
-        scr = SubtitlesScreen(session=None, settings=SubtitleSettings(subdl_api_key=None))
-        client = scr.make_subdl()
-        self.assertEqual(client.api_key, SUBDL_DEFAULT_API_KEY)
-        scr.set_subdl_api_key("Z")
-        self.assertEqual(scr.make_subdl().api_key, "Z")
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"MULTIPORTALPLAYER_DATA_DIR": d}, clear=False):
+            os.environ.pop("SUBDL_API_KEY", None)
+            os.environ.pop("SUBDL_API_KEY_FILE", None)
+            scr = SubtitlesScreen(session=None, settings=SubtitleSettings(subdl_api_key=None))
+            client = scr.make_subdl()
+            self.assertEqual(client.api_key, "")
+            scr.set_subdl_api_key("Z")
+            self.assertEqual(scr.make_subdl().api_key, "Z")
 
 
 class TestArabicM3UAutoUpdate(unittest.TestCase):
@@ -217,6 +233,39 @@ class TestArabicM3UAutoUpdate(unittest.TestCase):
             up = M3UAutoUpdater(srv.base_url + "/a.m3u", os.path.join(d, "c.m3u"), ttl_seconds=0.0, timeout=5, retries=0)
             up.refresh()
             self.assertTrue(up.is_stale())  # ttl=0 → دائماً قديم
+
+
+    def test_html_response_does_not_replace_valid_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "cached.m3u")
+            with open(cache, "w", encoding="utf-8") as fh:
+                fh.write(AR_M3U)
+            with self._server(body="<html><body>error</body></html>") as srv:
+                up = M3UAutoUpdater(srv.base_url + "/ara.m3u", cache, timeout=5, retries=0)
+                res = up.refresh()
+            self.assertTrue(res.from_cache)
+            self.assertEqual(res.playlist.count, 2)
+            with open(cache, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), AR_M3U)
+
+    def test_empty_response_does_not_replace_valid_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "cached.m3u")
+            with open(cache, "w", encoding="utf-8") as fh:
+                fh.write(AR_M3U)
+            with self._server(body="") as srv:
+                up = M3UAutoUpdater(srv.base_url + "/ara.m3u", cache, timeout=5, retries=0)
+                res = up.refresh()
+            self.assertTrue(res.from_cache)
+            self.assertEqual(res.playlist.count, 2)
+
+    def test_fetch_rejects_non_http_scheme(self):
+        up = M3UAutoUpdater("ftp://x.example/list.m3u", None, timeout=1, retries=0)
+        with self.assertRaises(ValueError):
+            up.fetch_text()
+        res = up.refresh()
+        self.assertEqual(res.playlist.count, 0)
+        self.assertIsNotNone(res.error)
 
 
 class TestGitHubActions(unittest.TestCase):

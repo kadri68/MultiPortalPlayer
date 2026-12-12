@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-MultiPortalPlayer — إضافة Enigma2 متعددة المصادر (مرحلة 1).
+MultiPortalPlayer — إضافة Enigma2 متعددة المصادر (Stalker/Xtream/M3U).
 
-المرحلة 1 توفّر الهيكل + قراءة المصادر + التخزين الأساسي:
-- `config_loader` : قراءة/توحيد المصادر من JSON و TXT
-- `m3u_parser`    : تحليل قوائم M3U / M3U8
-- `storage`       : المفضلة + استئناف المشاهدة
-- `models`        : نموذج البيانات الموحّد
-
-المزوّدات (`providers/`) والمشغل (`player/`) تُضاف في المراحل التالية.
+- `config_loader` : قراءة/توحيد المصادر والحسابات من JSON و TXT
+- `m3u_parser` / `m3u_auto` : قوائم M3U/M3U8 + مصدر عربي مدمج مع cache
+- `providers/` : مزوّدا Xtream وStalker/Ministra
+- `player/` : روابط التشغيل، استئناف المشاهدة، الترجمة (SubDL بمفتاح من ملف TXT)
+- `storage` / `search` : المفضلة والاستئناف والبحث المتقدم
+- `redact` : تنقيح الأسرار من الأخطاء والسجلات والعرض
+- `ui/` + `skin_fhd/` : واجهات FHD موصولة بالمزوّدين
 """
 from __future__ import annotations
 
-__version__ = "1.0.8"
+__version__ = "1.1.0"
 
 try:
     from .models import (  # noqa: F401
@@ -29,6 +29,7 @@ try:
     from .storage import Storage  # noqa: F401
     from .developer import developer_info, DEVELOPER_NAME, DEVELOPER_EMAIL, DEVELOPER_PHONE  # noqa: F401
     from .m3u_auto import arabic_m3u_source, M3UAutoUpdater, ARABIC_M3U_URL, ARABIC_M3U_SOURCE  # noqa: F401
+    from .redact import redact_url, redact_text, safe_url_label  # noqa: F401
 except ImportError:  # pragma: no cover - تشغيل كوحدات مستقلة خارج الحزمة
     pass
 
@@ -41,4 +42,6 @@ __all__ = [
     "Storage",
     "developer_info", "DEVELOPER_NAME", "DEVELOPER_EMAIL", "DEVELOPER_PHONE",
     "arabic_m3u_source", "M3UAutoUpdater", "ARABIC_M3U_URL", "ARABIC_M3U_SOURCE",
+    "redact_url", "redact_text", "safe_url_label",
+    "__version__",
 ]

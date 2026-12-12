@@ -9,5 +9,5 @@
 	<widget name="list" position="60,210" size="1800,640" scrollbarMode="showOnDemand" font="Regular;32" itemHeight="72" />
 	<!-- معاينة الإعدادات -->
 	<widget name="settings" position="60,880" size="1800,100" font="Regular;28" foregroundColor="#A0A0B0" valign="center" />
-	<eLabel text="OK: اختيار    GREEN: بحث SubDL    YELLOW: مدمجة/خارجية    RED: تفعيل/تعطيل    تأخير: +/-    حجم: +/-" position="60,1010" size="1800,50" font="Regular;26" foregroundColor="#A0A0B0" halign="center" valign="center" />
+	<eLabel text="OK: اختيار    GREEN: تحديث مفتاح SubDL    YELLOW: مدمجة/خارجية    BLUE: موضع    RED: تفعيل/تعطيل    INFO: حالة المفتاح" position="60,1010" size="1800,50" font="Regular;26" foregroundColor="#A0A0B0" halign="center" valign="center" />
 </screen>

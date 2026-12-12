@@ -148,6 +148,7 @@ class Episode:
     stream_id: Optional[str] = None
     container_extension: Optional[str] = None
     stream_url: Optional[str] = None
+    cmd: Optional[str] = None                  # أمر Stalker الخام (لـ create_link عند التشغيل)
     duration: Optional[float] = None
     description: Optional[str] = None
     logo: Optional[str] = None

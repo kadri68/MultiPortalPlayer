@@ -7,8 +7,10 @@
 		<convert type="ClockToText">Default</convert>
 	</widget>
 	<!-- قائمة المصادر -->
-	<widget name="list" position="60,130" size="1800,820" scrollbarMode="showOnDemand"
+	<widget name="list" position="60,130" size="1800,760" scrollbarMode="showOnDemand"
 		font="Regular;34" itemHeight="74" backgroundColor="#1A1A2E"
 		selectionDisabled="0" />
-	<eLabel text="OK: فتح    MENU: الإعدادات    RED: مفضلة    GREEN: بحث    YELLOW: إضافة مصدر    BLUE: بدء من البداية" position="60,990" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
+	<!-- حالة/رسائل (استيراد، بحث، مفضلة) -->
+	<widget name="status" position="60,900" size="1800,70" font="Regular;28" foregroundColor="#E94560" valign="center" />
+	<eLabel text="OK: فتح    RED: مفضلة    GREEN: بحث بالاسم    YELLOW: استيراد/إعادة تحميل    BLUE: ترجمة/SubDL    INFO: تفاصيل    MENU: حول" position="60,990" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
 </screen>

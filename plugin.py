@@ -15,12 +15,14 @@ from typing import Any, List
 
 try:
     from .developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info
+    from .redact import redact_text
     from .ui.crash_logger import append_log, log_exception, show_error_message
 except ImportError:  # pragma: no cover
     from developer import DEVELOPER_EMAIL, DEVELOPER_FULL, DEVELOPER_NAME, DEVELOPER_PHONE, developer_info  # type: ignore
+    from redact import redact_text  # type: ignore
     from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.0.8"
+__version__ = "1.1.0"
 
 PACKAGE_NAME = "MultiPortalPlayer"
 DISPLAY_NAME = "MultiPortalPlayer"
@@ -98,12 +100,13 @@ def main(session: Any = None, **kwargs: Any) -> Any:
     `/tmp/MultiPortalPlayer_error.log` ويظهر `Screens.MessageBox` إن توفّر،
     ولا يُبتلع بصمت.
     """
+    # لا kwargs خاماً في السجل أبداً: أسماء المفاتيح فقط + قيم منقّحة
     append_log(
         "main called",
-        "session=%s ENIGMA2_AVAILABLE=%s kwargs=%r version=%s" % (
+        "session=%s ENIGMA2_AVAILABLE=%s kwargs=%s version=%s" % (
             type(session).__name__ if session is not None else None,
             ENIGMA2_AVAILABLE,
-            kwargs,
+            redact_text(repr({key: "***" for key in kwargs})),
             __version__,
         ),
     )

@@ -26,11 +26,13 @@ try:
     from .m3u_parser import M3UPlaylist, parse_m3u, M3UKind, M3UEntry
     from .providers.http_client import run_async, DEFAULT_USER_AGENT
     from .providers.media import MediaItem, MediaKind
+    from .redact import read_file_limited, read_limited, redact_text, redact_url, validate_http_url
 except ImportError:  # pragma: no cover
     from models import Source, SourceType  # type: ignore
     from m3u_parser import M3UPlaylist, parse_m3u, M3UKind, M3UEntry  # type: ignore
     from providers.http_client import run_async, DEFAULT_USER_AGENT  # type: ignore
     from providers.media import MediaItem, MediaKind  # type: ignore
+    from redact import read_file_limited, read_limited, redact_text, redact_url, validate_http_url  # type: ignore
 
 __all__ = [
     "ARABIC_M3U_URL", "ARABIC_M3U_SOURCE_NAME", "DEFAULT_ARABIC_GROUPS",
@@ -47,6 +49,7 @@ DEFAULT_ARABIC_GROUPS = ["General", "News", "Documentary", "Sports", "Movies", "
 
 DEFAULT_TTL_SECONDS = 3600.0
 DEFAULT_TIMEOUT = 20.0
+MAX_M3U_BYTES = 64 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -100,13 +103,25 @@ def _atomic_write_text(path: str, text: str) -> None:
     directory = os.path.dirname(os.fspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
     tmp = "%s.tmp.%d" % (path, threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text); fh.flush()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text); fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         try:
-            os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
         except OSError:
             pass
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class M3UAutoUpdater:
@@ -167,11 +182,11 @@ class M3UAutoUpdater:
                 return self._memory
         if self.cache_path and os.path.exists(self.cache_path):
             try:
-                with open(self.cache_path, "r", encoding="utf-8-sig", errors="replace") as fh:
-                    text = fh.read()
+                raw = read_file_limited(self.cache_path, MAX_M3U_BYTES)
+                text = raw.decode("utf-8-sig", errors="replace")
                 if text.strip():
                     return text
-            except OSError:
+            except (OSError, ValueError):
                 return None
         return None
 
@@ -181,7 +196,8 @@ class M3UAutoUpdater:
 
     # -- جلب الشبكة ---------------------------------------------------
     def fetch_text(self) -> str:
-        """جلب محتوى M3U من الشبكة (urllib + timeout + retries بسيطة)."""
+        """جلب محتوى M3U: http/https فقط، بحد 64MB، مع retries بسيطة."""
+        url = validate_http_url(self.source_url)
         last_exc: Optional[Exception] = None
         attempts = max(1, self.retries + 1)
         import ssl
@@ -189,19 +205,21 @@ class M3UAutoUpdater:
         if not self.verify_tls:
             ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
         for attempt in range(attempts):
-            req = urllib.request.Request(self.source_url, headers={"User-Agent": self.user_agent, **self.headers})
+            req = urllib.request.Request(url, headers={"User-Agent": self.user_agent, **self.headers})
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:  # nosec B310
-                    raw = resp.read()
+                    raw = read_limited(resp, MAX_M3U_BYTES)
                 try:
                     return raw.decode("utf-8-sig")
                 except UnicodeDecodeError:
                     return raw.decode("latin-1")
+            except ValueError:
+                raise  # تجاوز الحجم/مخطط غير مسموح: لا إعادة محاولة
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if attempt < attempts - 1:
                     time.sleep(0.3 * (attempt + 1))
-        raise RuntimeError("فشل جلب M3U: %s" % last_exc)
+        raise RuntimeError("فشل جلب M3U: %s" % redact_text(last_exc))
 
     # -- التحديث ------------------------------------------------------
     def refresh(self) -> AutoUpdateResult:
@@ -212,6 +230,12 @@ class M3UAutoUpdater:
             playlist = parse_m3u(text)
             if playlist.kind == M3UKind.HLS_MEDIA and not playlist.entries:
                 raise RuntimeError("المحتوى ليس قائمة قنوات M3U صالحة")
+            head = text.lstrip("\ufeff").lstrip()[:512].lower()
+            if head.startswith(("<!doctype html", "<html")) or "<html" in head:
+                raise RuntimeError("المحتوى المجلوب صفحة HTML وليس قائمة M3U")
+            if not playlist.entries and "#EXTM3U" not in text.upper():
+                # HTML/فارغ/صفحة خطأ: لا نستبدل cache صالحاً بهذا المحتوى
+                raise RuntimeError("المحتوى المجلوب ليس قائمة M3U صالحة (لا عناصر ولا #EXTM3U)")
             with self._lock:
                 self._memory = text
                 self._memory_at = now
@@ -219,7 +243,7 @@ class M3UAutoUpdater:
                 _atomic_write_text(self.cache_path, text)
                 if self._meta_path:
                     _atomic_write_text(self._meta_path, json.dumps(
-                        {"fetched_at": now, "url": self.source_url, "bytes": len(text.encode("utf-8"))}, ensure_ascii=False))
+                        {"fetched_at": now, "url": redact_url(self.source_url), "bytes": len(text.encode("utf-8"))}, ensure_ascii=False))
             return AutoUpdateResult(playlist=playlist, source_url=self.source_url, cache_path=self.cache_path,
                                     from_cache=False, updated=True, error=None, fetched_at=now, cache_age_seconds=0.0)
         except Exception as exc:  # noqa: BLE001
@@ -228,10 +252,10 @@ class M3UAutoUpdater:
             age = self.cache_age_seconds()
             if cached is not None and (cached.entries or cached.header_attrs):
                 return AutoUpdateResult(playlist=cached, source_url=self.source_url, cache_path=self.cache_path,
-                                        from_cache=True, updated=False, error=str(exc), fetched_at=None, cache_age_seconds=age)
+                                        from_cache=True, updated=False, error=redact_text(exc), fetched_at=None, cache_age_seconds=age)
             # لا cache → قائمة فارغة (لا انهيار)
             return AutoUpdateResult(playlist=M3UPlaylist(), source_url=self.source_url, cache_path=self.cache_path,
-                                    from_cache=False, updated=False, error=str(exc), fetched_at=None, cache_age_seconds=age)
+                                    from_cache=False, updated=False, error=redact_text(exc), fetched_at=None, cache_age_seconds=age)
 
     # -- تحميل ذكي ----------------------------------------------------
     def load(self, force_refresh: bool = False, allow_network: bool = True, ttl_seconds: Optional[float] = None) -> M3UPlaylist:

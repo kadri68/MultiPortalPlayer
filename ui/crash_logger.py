@@ -8,6 +8,15 @@ import traceback
 from datetime import datetime
 from typing import Any, Optional
 
+try:  # تنقيح الأسرار قبل أي كتابة/عرض (redact في جذر الحزمة)
+    from ..redact import redact_text
+except Exception:  # noqa: BLE001 - تشغيل كوحدات مستقلة خارج الحزمة
+    try:
+        from redact import redact_text  # type: ignore
+    except Exception:  # noqa: BLE001 - لا نُسقط السجلّ إن غابت الوحدة
+        def redact_text(text: Any) -> str:  # type: ignore
+            return "" if text is None else str(text)
+
 ERROR_LOG_PATH = os.environ.get("MULTIPORTALPLAYER_ERROR_LOG", "/tmp/MultiPortalPlayer_error.log")
 
 # مسار ثانوي إن تعذر الكتابة في /tmp (لا يخفي الخطأ الأصلي)
@@ -30,7 +39,8 @@ def _format_exception(exc: Optional[BaseException] = None) -> str:
 def append_log(context: str, message: str) -> None:
     """كتابة حدث تشخيصي فوري، مع fsync، إلى `/tmp/MultiPortalPlayer_error.log`."""
     stamp = datetime.now().isoformat(timespec="milliseconds")
-    block = "\n===== %s [%s] =====\n%s\n" % (stamp, context, message)
+    # لا كلمة مرور/توكن/مفتاح في السجل أبداً: نقّح السياق والرسالة معاً
+    block = "\n===== %s [%s] =====\n%s\n" % (stamp, redact_text(context), redact_text(message))
     targets = [ERROR_LOG_PATH]
     if FALLBACK_ERROR_LOG_PATH not in targets:
         targets.append(FALLBACK_ERROR_LOG_PATH)
@@ -67,11 +77,11 @@ def append_log(context: str, message: str) -> None:
 
 def log_exception(context: str, exc: Optional[BaseException] = None, *, show_message: bool = False,
                   session: Any = None) -> str:
-    """تسجيل traceback كامل + إظهار `MessageBox` إن طُلب. يعيد النص."""
-    trace = _format_exception(exc)
+    """تسجيل traceback كامل + إظهار `MessageBox` إن طُلب. يعيد النص المنقّح."""
+    trace = redact_text(_format_exception(exc))
     append_log(context, trace)
     try:
-        print("[MultiPortalPlayer] %s\n%s" % (context, trace), file=sys.stderr)
+        print(redact_text("[MultiPortalPlayer] %s\n%s" % (context, trace)), file=sys.stderr)
     except Exception as print_exc:  # noqa: BLE001
         # فشل `stderr` لا يمنع الملف؛ لا `pass` صامت
         append_log("stderr print failed after %s" % context, repr(print_exc))
@@ -95,7 +105,7 @@ def show_error_message(session: Any, context: str, trace: str = "") -> None:
     if trace:
         lines = [ln.strip() for ln in trace.splitlines() if ln.strip()]
         last = lines[-1][:240] if lines else ""
-    message = (
+    message = redact_text(
         "MultiPortalPlayer error\n\n%s\n\n%s\n\nFull log:\n%s"
         % (context, last or "Unknown error", ERROR_LOG_PATH)
     )

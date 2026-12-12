@@ -53,3 +53,20 @@ Thumbs.db
 
 # Temp DOCX generation
 *.tmp.docx
+
+# Secrets / credentials (never commit)
+.env
+*.key
+*.pem
+/subdl_key.txt
+/accounts.txt
+
+# Local source lists at repo root (examples/ stay tracked)
+/sources.json
+/sources.txt
+!examples/sources.json
+!examples/sources.txt
+
+# Logs / backups
+*.log
+*.bak
