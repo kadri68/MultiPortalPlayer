@@ -116,7 +116,7 @@ class TestStalker(unittest.TestCase):
     def test_portal_info(self):
         with MockHTTPServer(stalker_responder) as srv:
             info = make_provider(srv).portal_info()
-            self.assertEqual(info["token"], "TOK123")
+            self.assertEqual(info["token"], "***")  # مقنّع: آمن للعرض/السجل
             self.assertEqual(info["mac"], MAC)
             self.assertEqual(info["profile"]["name"], "MAG250")
 

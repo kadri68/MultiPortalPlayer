@@ -82,14 +82,27 @@ def _atomic_write_json(path: str, obj: Any) -> None:
     os.makedirs(directory, exist_ok=True)
     tmp = "%s.tmp.%d" % (path, threading.get_ident())
     data = json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
+    # 0600: قد تحتوي المفضلة/الاستئناف روابط ببيانات اعتماد
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         try:
-            os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
         except OSError:
             pass
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_json_file(path: str, backup_corrupt: bool = True) -> Any:

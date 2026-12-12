@@ -2,13 +2,17 @@
 """اختبارات m3u_parser (M3U / M3U8 + HLS)."""
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(PROJECT_ROOT))
 sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from MultiPortalPlayer import m3u_parser as mp  # noqa: E402
+from mock_server import MockHTTPServer  # noqa: E402
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -156,6 +160,31 @@ class TestHelpers(unittest.TestCase):
         pl = mp.parse_m3u('#EXTM3U\n#EXTINF:-1 radio="true",Radio FM\nhttp://x\n')
         self.assertTrue(pl.entries[0].radio)
 
+
+class TestLoadM3ULimits(unittest.TestCase):
+    def test_non_http_scheme_rejected(self):
+        for url in ("ftp://x.example/list.m3u", "file:///etc/passwd"):
+            with self.assertRaises(ValueError):
+                mp.load_m3u(url)
+
+    def test_local_file_size_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "big.m3u")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#EXTM3U\n" + "#EXTINF:-1,X\nhttp://x/1\n" * 100)
+            with mock.patch.object(mp, "MAX_M3U_BYTES", 64):
+                with self.assertRaises(ValueError):
+                    mp.load_m3u(path)
+
+
+    def test_http_size_limit_and_scheme_ok(self):
+        body = "#EXTM3U\n" + "#EXTINF:-1,X\nhttp://x/1\n" * 100
+        with MockHTTPServer(lambda req, raw: (200, body.encode(), {})) as srv:
+            pl = mp.load_m3u(srv.base_url + "/list.m3u")
+            self.assertEqual(pl.count, 100)
+            with mock.patch.object(mp, "MAX_M3U_BYTES", 64):
+                with self.assertRaises(ValueError):
+                    mp.load_m3u(srv.base_url + "/list.m3u")
 
 if __name__ == "__main__":
     unittest.main()

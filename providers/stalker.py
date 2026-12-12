@@ -16,28 +16,32 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 try:
-    from ..models import Source, SourceType, normalize_mac
+    from ..models import Source, SourceType, is_valid_mac, normalize_mac
+    from ..redact import mask_secret, redact_text, redact_url
     from .base import BaseProvider
     from .errors import (AuthenticationError, NetworkError, NotFoundError,
                          ParseError, ProviderError, ProviderTimeoutError)
-    from .http_client import request as http_request
+    from .http_client import DEFAULT_MAX_BYTES, request as http_request
     from .media import Category, Episode, MediaItem, MediaKind, Season, Series
 except ImportError:  # pragma: no cover
-    from models import Source, SourceType, normalize_mac  # type: ignore
+    from models import Source, SourceType, is_valid_mac, normalize_mac  # type: ignore
+    from redact import mask_secret, redact_text, redact_url  # type: ignore
     from providers.base import BaseProvider  # type: ignore
     from providers.errors import (AuthenticationError, NetworkError, NotFoundError,  # type: ignore
                                   ParseError, ProviderError, ProviderTimeoutError)
-    from providers.http_client import request as http_request  # type: ignore
+    from providers.http_client import DEFAULT_MAX_BYTES, request as http_request  # type: ignore
     from providers.media import Category, Episode, MediaItem, MediaKind, Season, Series  # type: ignore
 
 __all__ = ["StalkerProvider"]
 
 _URL_RE = re.compile(r"(?:https?|rtsp|rtmp|rtmps|rtsps|mms|mmsh|udp|rtp)://[^\s'\"<>]+", re.IGNORECASE)
 _MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
-_DEFAULT_MAC = "00:1A:79:00:00:00"
+# سقف صفحات الترقيم الكامل (live/vod/series) حماية من بوابات لا تنتهي.
+STALKER_MAX_PAGES = 200
+_PROTECTED_HEADERS = {"authorization", "cookie"}
 
 
 def _s(value: Any) -> Optional[str]:
@@ -73,28 +77,71 @@ def _to_float(value: Any) -> Optional[float]:
         return None
 
 
+def _safe_cookie_value(value: Any, default: str, pattern: str) -> str:
+    """تنقية قيمة Cookie: قصّ عند أول ``;``/مسافة/سطر، ثم أحرف آمنة فقط."""
+    text = _s(value) or default
+    text = re.split(r"[;\s\r\n]", text, maxsplit=1)[0]
+    text = re.sub(pattern, "", text)
+    return text or default
+
+
+def _safe_language(value: Any) -> str:
+    return _safe_cookie_value(value, "en", r"[^A-Za-z0-9_-]")
+
+
+def _safe_timezone(value: Any) -> str:
+    return _safe_cookie_value(value, "Europe/London", r"[^A-Za-z0-9_+\-/]")
+
+
+_SECRET_KEYS = {"token", "password", "passwd", "pass", "pwd", "api_key",
+                "apikey", "auth", "authorization", "cookie", "secret",
+                "access_token", "session"}
+
+
+def _mask_sensitive(obj: Any) -> Any:
+    """نسخة منقّحة من بنية (dict/list) للعرض: أسرار مقنّعة وروابط منقّحة."""
+    if isinstance(obj, dict):
+        return {k: (mask_secret(v) if str(k).strip().lower() in _SECRET_KEYS
+                    else _mask_sensitive(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_mask_sensitive(v) for v in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
+    return obj
+
+
 class StalkerProvider(BaseProvider):
     """مزوّد Stalker / Ministra."""
 
     provider_type = "stalker"
+    max_pages = STALKER_MAX_PAGES  # سقف الترقيم الكامل
 
     def __init__(self, source: Source, *, timeout: float = 15.0, retries: int = 2,
                  user_agent: Optional[str] = None, verify_tls: bool = True,
                  headers: Optional[Dict[str, str]] = None,
                  mac: Optional[str] = None, token: Optional[str] = None,
                  profile: Optional[str] = None, timezone: Optional[str] = None,
-                 language: Optional[str] = None, auto_reauth: bool = True) -> None:
+                 language: Optional[str] = None, auto_reauth: bool = True,
+                 max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         super().__init__(source, timeout=timeout, retries=retries,
-                         user_agent=user_agent or _MAG_UA, verify_tls=verify_tls, headers=headers)
+                         user_agent=user_agent or _MAG_UA, verify_tls=verify_tls,
+                         headers=headers, max_bytes=max_bytes)
         portal = _s(source.url) or _s(source.portal)
         if not portal:
             raise ProviderError("Stalker: portal/url مطلوب", provider=self.provider_type)
         self.portal = portal
-        self.mac = normalize_mac(mac or source.mac) or _DEFAULT_MAC
+        normalized_mac = normalize_mac(mac or source.mac)
+        if (not normalized_mac or not is_valid_mac(normalized_mac)
+                or normalized_mac == "00:00:00:00:00:00"):
+            raise AuthenticationError(
+                "Stalker: عنوان MAC صالح مطلوب (MAC غائب أو فاسد)؛ "
+                "لا يُستخدم أي MAC افتراضي",
+                provider=self.provider_type)
+        self.mac = normalized_mac
         self.token: Optional[str] = _s(token) or _s(source.token)
         self.profile: Optional[str] = _s(profile) or _s(source.profile)
-        self.timezone = _s(timezone) or _s(source.timezone) or "Europe/London"
-        self.language = _s(language) or _s(source.language) or "en"
+        self.timezone = _safe_timezone(_s(timezone) or _s(source.timezone))
+        self.language = _safe_language(_s(language) or _s(source.language))
         self.auto_reauth = auto_reauth
         self.profile_info: Dict[str, Any] = {}   # نتيجة get_profile
         self.load_url = self._resolve_load_url(portal)
@@ -113,6 +160,10 @@ class StalkerProvider(BaseProvider):
             base = base[:-2].rstrip("/")
         return base + "/server/load.php"
 
+    def _logo(self, value: Any) -> Optional[str]:
+        """شعار: النسبي يُربط بجذر البوابة، والمطلق يبقى كما هو."""
+        return _stalker_logo(value, self.portal_root)
+
     @property
     def portal_root(self) -> str:
         base = self.portal.strip().rstrip("/")
@@ -121,7 +172,9 @@ class StalkerProvider(BaseProvider):
         return base
 
     def _headers(self) -> Dict[str, str]:
-        cookie = "mac=%s; stb_lang=%s; timezone=%s;" % (self.mac, self.language, self.timezone)
+        # language/timezone منقّاة (بلا ; أو أسطر) حتى لا تُحقن كوكيز إضافية.
+        cookie = "mac=%s; stb_lang=%s; timezone=%s" % (
+            self.mac, _safe_language(self.language), _safe_timezone(self.timezone))
         hdrs = {
             "User-Agent": self.user_agent,
             "X-User-Agent": "Model: MAG250; Link: WiFi",
@@ -130,9 +183,14 @@ class StalkerProvider(BaseProvider):
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "X-Requested-With": "XMLHttpRequest",
         }
+        # base_headers لا تستطيع تجاوز Authorization/Cookie (بأي حالة أحرف).
+        for key, value in (self.base_headers or {}).items():
+            if str(key).strip().lower() in _PROTECTED_HEADERS:
+                continue
+            hdrs[key] = value
+        hdrs["Cookie"] = cookie
         if self.token:
             hdrs["Authorization"] = "Bearer %s" % self.token
-        hdrs.update(self.base_headers)
         return hdrs
 
     # ------------------------------------------------------------------
@@ -156,13 +214,16 @@ class StalkerProvider(BaseProvider):
             raise
         except ProviderError:
             raise
-        # Stalker قد يُرجع خطأ داخل js
+        # Stalker قد يُرجع خطأ داخل js: إعادة مصادقة واحدة، ثم فشل واضح.
         if isinstance(data, dict):
             js = data.get("js", data)
-            if isinstance(js, dict) and js.get("error") and not _reauth_done and self.auto_reauth:
-                # محاولة إعادة مصادقة مرة
-                self.handshake()
-                return self._api(type_, action, params, _reauth_done=True)
+            if isinstance(js, dict) and js.get("error"):
+                if self.auto_reauth and not _reauth_done:
+                    self.handshake()
+                    return self._api(type_, action, params, _reauth_done=True)
+                raise AuthenticationError(
+                    "Stalker: خطأ من البوابة: %s" % redact_text(js.get("error")),
+                    provider=self.provider_type)
         return data
 
     @staticmethod
@@ -183,19 +244,79 @@ class StalkerProvider(BaseProvider):
                 return [v for v in inner.values() if isinstance(v, dict)]
         return []
 
+    def _paged_items(self, type_: str, action: str,
+                     params: Dict[str, Any], page: Optional[int]) -> List[Dict[str, Any]]:
+        """عناصر قائمة مرقّمة.
+
+        ``page`` رقم صريح = تلك الصفحة فقط (توافق قديم). ``page=None``
+        (الافتراضي الجديد) = جلب كل الصفحات حتى: اكتمال ``total_items``،
+        أو صفحة فارغة/أقصر من ``max_page_items``، أو تكرار صفحة كاملة
+        (بوابة تتجاهل ``p``)، وبسقف ``max_pages`` (200) صفحة كحد أقصى
+        يُعاد بعدها ما جُمع.
+        """
+        if page is not None:
+            page_no = int(page)
+            if page_no < 1:
+                raise ProviderError("Stalker: رقم الصفحة يجب أن يكون >= 1",
+                                    provider=self.provider_type)
+            data = self._api(type_, action, dict(params, p=page_no))
+            return self._data_list(self._js(data))
+        cap = max(1, min(int(getattr(self, "max_pages", STALKER_MAX_PAGES)
+                           or STALKER_MAX_PAGES), STALKER_MAX_PAGES))
+        collected: List[Dict[str, Any]] = []
+        seen_pages = set()
+        first_size: Optional[int] = None
+        for page_no in range(1, cap + 1):
+            data = self._api(type_, action, dict(params, p=page_no))
+            js = self._js(data)
+            items = self._data_list(js)
+            if not items:
+                break
+            fingerprint = tuple(
+                (str(x.get("id")), str(x.get("cmd")), str(x.get("name")))
+                for x in items)
+            if fingerprint in seen_pages:
+                break  # البوابة تتجاهل p وتعيد الصفحة نفسها
+            seen_pages.add(fingerprint)
+            collected.extend(items)
+            total = per_page = None
+            if isinstance(js, dict):
+                total = _to_int(_first(js, "total_items", "total", "count"))
+                per_page = _to_int(_first(js, "max_page_items", "per_page",
+                                          "page_size", "limit"))
+            if total and len(collected) >= total:
+                break
+            if per_page and len(items) < per_page:
+                break
+            if first_size is None:
+                first_size = len(items)
+            elif total is None and per_page is None and len(items) < first_size:
+                break
+        return collected
+
     # ------------------------------------------------------------------
     # المصادقة (MAC + Token + Profile)
     # ------------------------------------------------------------------
     def handshake(self) -> Dict[str, Any]:
-        """`type=stb&action=handshake` → يجلب/يجدّد `token`."""
-        data = self._api("stb", "handshake", {"token": self.token or ""}, _reauth_done=True)
+        """`type=stb&action=handshake` → يجلب/يجدّد `token`.
+
+        صارم: ``js.error`` فشل مصادقة، وغياب token في الرد فشل مصادقة
+        أيضاً (لا نجاح كاذب بتوكن قديم/فارغ).
+        """
+        data = self._api("stb", "handshake", {"token": self.token or ""},
+                         _reauth_done=True)
         js = self._js(data)
-        token = None
-        if isinstance(js, dict):
-            token = _s(js.get("token")) or _s(js.get("Token"))
-        if token:
-            self.token = token
-        return js if isinstance(js, dict) else {}
+        if isinstance(js, dict) and js.get("error"):
+            raise AuthenticationError(
+                "Stalker: handshake فشل: %s" % redact_text(js.get("error")),
+                provider=self.provider_type)
+        token = (_s(js.get("token")) or _s(js.get("Token"))) if isinstance(js, dict) else None
+        if not token:
+            raise AuthenticationError(
+                "Stalker: handshake لم يُعِد token صالحاً (تحقق من MAC/البوابة)",
+                provider=self.provider_type)
+        self.token = token
+        return js
 
     # alias
     def get_token(self) -> Optional[str]:
@@ -225,10 +346,14 @@ class StalkerProvider(BaseProvider):
     def genres(self) -> List[Category]:
         return self.live_categories()
 
-    def live_streams(self, category_id: Optional[str] = None, page: int = 1) -> List[MediaItem]:
-        params = {"genre": category_id if category_id not in (None, "") else "*", "p": page, "JsHttpRequest": "1-xml"}
-        data = self._api("itv", "get_ordered_list", params)
-        return [self._live_from_raw(x) for x in self._data_list(self._js(data))]
+    def live_streams(self, category_id: Optional[str] = None,
+                     page: Optional[int] = None) -> List[MediaItem]:
+        """قنوات مباشرة. ``page=None`` (افتراضي) يجلب كل الصفحات (سقف 200)؛
+        رقم صريح يجلب تلك الصفحة فقط."""
+        params = {"genre": category_id if category_id not in (None, "") else "*",
+                  "JsHttpRequest": "1-xml"}
+        return [self._live_from_raw(x)
+                for x in self._paged_items("itv", "get_ordered_list", params, page)]
 
     def all_channels(self) -> List[MediaItem]:
         """`get_all_channels` — كل القنوات."""
@@ -247,7 +372,7 @@ class StalkerProvider(BaseProvider):
             stream_id=cid,
             cmd=_s(_first(x, "cmd", "mc_cmd")),
             category_id=_s(_first(x, "tv_genre_id", "genre_id", "category_id")),
-            logo=_stalker_logo(_first(x, "logo", "stream_icon", "icon")),
+            logo=self._logo(_first(x, "logo", "stream_icon", "icon")),
             tvg_id=_s(_first(x, "xmltv_id", "epg_id", "tvg_id")),
             number=_to_int(_first(x, "number", "ch_num", "num")),
             extra={k: v for k, v in x.items()},
@@ -260,10 +385,14 @@ class StalkerProvider(BaseProvider):
         data = self._api("vod", "get_categories")
         return _stalker_categories(self._js(data), MediaKind.MOVIE)
 
-    def vod_streams(self, category_id: Optional[str] = None, page: int = 1) -> List[MediaItem]:
-        params = {"category": category_id if category_id not in (None, "") else "*", "p": page, "JsHttpRequest": "1-xml"}
-        data = self._api("vod", "get_ordered_list", params)
-        return [self._vod_from_raw(x) for x in self._data_list(self._js(data))]
+    def vod_streams(self, category_id: Optional[str] = None,
+                    page: Optional[int] = None) -> List[MediaItem]:
+        """أفلام VOD. ``page=None`` (افتراضي) يجلب كل الصفحات (سقف 200)؛
+        رقم صريح يجلب تلك الصفحة فقط."""
+        params = {"category": category_id if category_id not in (None, "") else "*",
+                  "JsHttpRequest": "1-xml"}
+        return [self._vod_from_raw(x)
+                for x in self._paged_items("vod", "get_ordered_list", params, page)]
 
     def _vod_from_raw(self, x: Dict[str, Any]) -> MediaItem:
         mid = _s(_first(x, "id", "movie_id", "video_id"))
@@ -278,7 +407,7 @@ class StalkerProvider(BaseProvider):
             cmd=_s(_first(x, "cmd", "mc_cmd")),
             category_id=_s(x.get("category_id")),
             category_name=_s(x.get("category_name")),
-            logo=_stalker_logo(_first(x, "screenshot_uri", "cover", "logo", "icon")),
+            logo=self._logo(_first(x, "screenshot_uri", "cover", "logo", "icon")),
             description=_s(_first(x, "description", "plot")),
             genre=_s(_first(x, "genre", "category_name")),
             year=_s(_first(x, "year", "released")),
@@ -294,10 +423,14 @@ class StalkerProvider(BaseProvider):
         data = self._api("series", "get_categories")
         return _stalker_categories(self._js(data), MediaKind.SERIES)
 
-    def series(self, category_id: Optional[str] = None, page: int = 1) -> List[MediaItem]:
-        params = {"category": category_id if category_id not in (None, "") else "*", "p": page, "JsHttpRequest": "1-xml"}
-        data = self._api("series", "get_ordered_list", params)
-        return [self._series_from_raw(x) for x in self._data_list(self._js(data))]
+    def series(self, category_id: Optional[str] = None,
+               page: Optional[int] = None) -> List[MediaItem]:
+        """مسلسلات. ``page=None`` (افتراضي) يجلب كل الصفحات (سقف 200)؛
+        رقم صريح يجلب تلك الصفحة فقط."""
+        params = {"category": category_id if category_id not in (None, "") else "*",
+                  "JsHttpRequest": "1-xml"}
+        return [self._series_from_raw(x)
+                for x in self._paged_items("series", "get_ordered_list", params, page)]
 
     def _series_from_raw(self, x: Dict[str, Any]) -> MediaItem:
         sid = _s(_first(x, "id", "series_id", "movie_id"))
@@ -312,7 +445,7 @@ class StalkerProvider(BaseProvider):
             cmd=_s(_first(x, "cmd", "mc_cmd")),
             category_id=_s(x.get("category_id")),
             category_name=_s(x.get("category_name")),
-            logo=_stalker_logo(_first(x, "screenshot_uri", "cover", "logo", "icon")),
+            logo=self._logo(_first(x, "screenshot_uri", "cover", "logo", "icon")),
             description=_s(_first(x, "description", "plot")),
             genre=_s(x.get("genre")),
             year=_s(_first(x, "year", "released")),
@@ -335,7 +468,7 @@ class StalkerProvider(BaseProvider):
             source_id=self.source_id,
             source_name=self.source_name,
             category_id=_s(info.get("category_id")),
-            cover=_stalker_logo(_first(info, "screenshot_uri", "cover", "logo")),
+            cover=self._logo(_first(info, "screenshot_uri", "cover", "logo")),
             description=_s(_first(info, "description", "plot")),
             genre=_s(info.get("genre")),
             seasons=seasons,
@@ -376,7 +509,15 @@ class StalkerProvider(BaseProvider):
         من عنصر/أمر → رابط بث نهائي. يستخدم `create_link` عند الحاجة.
         """
         cmd = None
-        if isinstance(item_or_cmd, MediaItem):
+        if isinstance(item_or_cmd, Episode):
+            # حلقة Stalker: cmd الخام يمر عبر create_link قبل التشغيل.
+            cmd = item_or_cmd.cmd or item_or_cmd.stream_url
+            if (item_or_cmd.stream_url and _URL_RE.search(item_or_cmd.stream_url)
+                    and not item_or_cmd.cmd):
+                return item_or_cmd.stream_url
+            if type_ is None:
+                type_ = "vod"
+        elif isinstance(item_or_cmd, MediaItem):
             cmd = item_or_cmd.cmd or item_or_cmd.stream_url
             if item_or_cmd.stream_url and _URL_RE.search(item_or_cmd.stream_url) and not item_or_cmd.cmd:
                 return item_or_cmd.stream_url
@@ -396,10 +537,12 @@ class StalkerProvider(BaseProvider):
     # معلومات البوابة
     # ------------------------------------------------------------------
     def portal_info(self) -> Dict[str, Any]:
-        """handshake + get_profile معاً."""
+        """handshake + get_profile معاً (آمن للعرض/السجل: token مقنّع)."""
         self.handshake()
         profile = self.get_profile()
-        return {"token": self.token, "profile": profile, "mac": self.mac, "portal": self.portal}
+        return {"token": mask_secret(self.token),
+                "profile": _mask_sensitive(profile),
+                "mac": self.mac, "portal": redact_url(self.portal)}
 
 
 # ---------------------------------------------------------------------------
@@ -417,11 +560,15 @@ def extract_stream_url(cmd: Optional[str]) -> Optional[str]:
     return cmd or None
 
 
-def _stalker_logo(value: Any) -> Optional[str]:
+def _stalker_logo(value: Any, base: Optional[str] = None) -> Optional[str]:
+    """شعار مطلق كما هو؛ نسبي (``/logo.png`` أو ``logos/x.png``) يُربط بجذر البوابة."""
     url = _s(value)
     if not url:
         return None
-    # بعض البوابات تُرجع مساراً نسبياً
+    if url.lower().startswith(("http://", "https://", "data:")):
+        return url
+    if base:
+        return urljoin(base.rstrip("/") + "/", url)
     return url
 
 
@@ -495,9 +642,10 @@ def _parse_episodes(raw_list: List[Dict[str, Any]], *, series_id: Optional[str],
             episode=num,
             stream_id=eid,
             stream_url=(extract_stream_url(cmd) if cmd else None),
+            cmd=cmd or None,
             duration=_parse_duration(_first(e, "time", "duration", "len")),
             description=_s(_first(e, "description", "plot")),
-            logo=_stalker_logo(_first(e, "screenshot_uri", "cover")),
+            logo=provider._logo(_first(e, "screenshot_uri", "cover")),
             extra=e,
         ))
     eps.sort(key=lambda x: (x.season or 0, x.episode or 0))

@@ -11,14 +11,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Optional, Union
 
 try:
+    from ..redact import redact_url
     from ..models import ResumePoint
     from ..storage import Storage
     from ..providers.media import MediaItem, MediaKind
 except ImportError:  # pragma: no cover
+    from redact import redact_url  # type: ignore
     from models import ResumePoint  # type: ignore
     from storage import Storage  # type: ignore
     from providers.media import MediaItem, MediaKind  # type: ignore
@@ -35,6 +38,22 @@ def _norm(text: Any) -> str:
     return ("" if text is None else str(text)).strip()
 
 
+def _url_identity(url: Any) -> str:
+    """هوية رابط لمفتاح استئناف يُحفظ على القرص.
+
+    رابط بلا أسرار يبقى مقروءاً (توافق المفاتيح القديمة)؛ رابط يحمل
+    بيانات اعتماد/توكن (Xtream وغيره) يُستبدل ببصمة SHA-256 ثابتة حتى
+    لا تُخزّن الأسرار في ملف الاستئناف.
+    """
+    text = _norm(url)
+    if not text:
+        return ""
+    if redact_url(text) != text:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        return "url-sha256:%s" % digest
+    return text
+
+
 def _seg(*parts: Any) -> str:
     return "|".join(_norm(p).replace("|", " ") for p in parts)
 
@@ -45,7 +64,7 @@ def _seg(*parts: Any) -> str:
 
 def key_for_movie(source_id: Optional[str], external_id: Optional[str] = None,
                   url: Optional[str] = None, name: Optional[str] = None) -> str:
-    identity = _norm(external_id) or _norm(url) or _norm(name).lower()
+    identity = _norm(external_id) or _url_identity(url) or _norm(name).lower()
     return _seg("movie", source_id, identity)
 
 
@@ -60,14 +79,14 @@ def key_for_episode(source_id: Optional[str], series_id: Optional[str],
 
 def key_for_m3u(source_id: Optional[str], tvg_id: Optional[str] = None,
                 url: Optional[str] = None, name: Optional[str] = None, group: Optional[str] = None) -> str:
-    identity = _norm(tvg_id) or _norm(url) or _norm(name).lower()
+    identity = _norm(tvg_id) or _url_identity(url) or _norm(name).lower()
     return _seg("m3u", source_id, group, identity)
 
 
 def key_for_media_item(item: Union[MediaItem, str], **_: Any) -> str:
     """مفتاح من `MediaItem` (أو نص رابط)."""
     if isinstance(item, str):
-        return _seg("m3u", None, item)
+        return _seg("m3u", None, _url_identity(item) or item)
     kind = item.kind
     sid = item.source_id
     if kind == MediaKind.EPISODE:

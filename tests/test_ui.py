@@ -9,6 +9,9 @@ import xml.etree.ElementTree as ET
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(PROJECT_ROOT))
 sys.path.insert(0, PROJECT_ROOT)
+# عزل مجلد البيانات الافتراضي عن جهاز التطوير (YELLOW يكتب قالباً عند الحاجة)
+os.environ.setdefault("MULTIPORTALPLAYER_DATA_DIR",
+                      tempfile.mkdtemp(prefix="mpp-test-ui-"))
 
 from MultiPortalPlayer.models import Source, SourceType  # noqa: E402
 from MultiPortalPlayer.storage import Storage  # noqa: E402
@@ -107,6 +110,23 @@ class TestMediaScreen(unittest.TestCase):
     def test_skin_name(self):
         self.assertEqual(MediaScreen(session=None, items=[]).skin_name, "media_fhd.xml")
 
+    def test_color_buttons_real_actions(self):
+        # GREEN يدور التبويب، YELLOW يدور التصنيف، RED مفضلة، INFO تفاصيل
+        with tempfile.TemporaryDirectory() as d:
+            scr = MediaScreen(session=None, items=_items(), storage=Storage(d))
+            self.assertEqual(scr.active_tab, "live")
+            scr.key_green()
+            self.assertEqual(scr.active_tab, "movies")
+            scr.key_green(); scr.key_green()
+            self.assertEqual(scr.active_tab, "live")
+            scr.key_yellow()  # مجموعة News محلياً
+            self.assertEqual(scr.model["category"]["name"], "News")
+            self.assertTrue(scr.key_red())
+            self.assertIn("أُضيفت إلى المفضلة", scr.last_message)
+            self.assertIn("World News", scr.key_info())
+            self.assertFalse(scr.model["loading"])
+            self.assertIsNone(scr.model["error"])
+
 
 class TestSubtitlesScreen(unittest.TestCase):
     def test_controls(self):
@@ -126,8 +146,15 @@ class TestSubtitlesScreen(unittest.TestCase):
         self.assertIn("external", m["actions"])
 
     def test_subdl_absent_safe(self):
-        scr = SubtitlesScreen(session=None, subdl=None)
-        self.assertEqual(scr.search_subdl("x"), [])
+        with tempfile.TemporaryDirectory() as d:
+            scr = SubtitlesScreen(session=None, subdl=None, data_dir=d,
+                                  key_loader=lambda path=None: "")
+            self.assertEqual(scr.search_subdl("x"), [])
+            # حالة المفتاح ظاهرة مع إرشاد الملف، وGREEN يعيد القراءة
+            self.assertFalse(scr.model["subdl_key_present"])
+            self.assertIn("subdl_key.txt", scr.model["subdl_key_status"])
+            status = scr.key_green()
+            self.assertFalse(status["present"])
 
     def test_skin_name(self):
         self.assertEqual(SubtitlesScreen(session=None).skin_name, "subtitles_fhd.xml")
@@ -268,6 +295,12 @@ class TestRealSessionNavigation(unittest.TestCase):
         self.assertIn("items", kwargs)
         self.assertEqual(kwargs.get("title"), "M3U")
         self.assertIn("player_mode", kwargs)
+        # توصيل كامل: مصدر + تخزين + مدير استئناف يمرَّر لشاشة الوسائط
+        self.assertEqual(kwargs["source"].id, "m3u1")
+        self.assertIsNotNone(kwargs["storage"])
+        self.assertIsNotNone(kwargs["resume_manager"])
+        self.assertIn("provider", kwargs)
+        self.assertIn("provider_factory", kwargs)
 
     def test_color_and_menu_open_real_screens_or_dialogs_in_enigma2(self):
         class FakeSession:

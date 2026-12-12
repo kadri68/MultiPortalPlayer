@@ -28,6 +28,7 @@ try:
     from .providers import create_provider
     from .providers.errors import ProviderError
     from .providers.http_client import run_async
+    from .redact import read_limited, redact_text, validate_http_url
 except ImportError:  # pragma: no cover
     from models import Source, SourceType  # type: ignore
     from m3u_parser import parse_m3u_file, parse_m3u  # type: ignore
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover
     from providers import create_provider  # type: ignore
     from providers.errors import ProviderError  # type: ignore
     from providers.http_client import run_async  # type: ignore
+    from redact import read_limited, redact_text, validate_http_url  # type: ignore
 
 __all__ = [
     "SearchQuery", "SearchResult", "SearchSourceError", "SearchEngine",
@@ -334,7 +336,7 @@ class SearchEngine:
                     result.errors.append(SearchSourceError(
                         source_id=getattr(p, "source_id", None),
                         source_name=getattr(p, "source_name", None),
-                        error=str(exc),
+                        error=redact_text(exc),
                     ))
 
         result.items = _dedup(collected)
@@ -384,7 +386,8 @@ class _M3USourceProvider:
         src = self.source
         if not src.url:
             return []
-        if src.url.lower().startswith(("http://", "https://")):
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", src.url):
+            # أي مخطط شبكي يمر عبر _fetch_text الذي يرفض غير http/https
             pl = parse_m3u(_fetch_text(src.url))
         else:
             pl = parse_m3u_file(src.url)
@@ -399,10 +402,17 @@ class _M3USourceProvider:
         return out
 
 
+MAX_M3U_FETCH_BYTES = 64 * 1024 * 1024
+
+
 def _fetch_text(url: str, timeout: float = 15.0) -> str:
+    """جلب نص M3U: http/https فقط وبحد 64MB."""
     import urllib.request
-    with urllib.request.urlopen(url, timeout=timeout) as resp:  # nosec B310
-        return resp.read().decode("utf-8-sig", errors="replace")
+    url = validate_http_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "MultiPortalPlayer/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - مخطط مُتحقق منه
+        raw = read_limited(resp, MAX_M3U_FETCH_BYTES)
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -436,10 +446,26 @@ def _atomic_write_json(path: str, obj: Any) -> None:
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     tmp = "%s.tmp.%d" % (path, threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        fh.flush(); os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class SavedFilterStore:

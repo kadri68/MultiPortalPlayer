@@ -8,12 +8,15 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Callable, Dict, List, Optional
 
 try:  # package
     from .crash_logger import append_log, log_exception
+    from ..redact import redact_text
 except ImportError:  # pragma: no cover
     from crash_logger import append_log, log_exception  # type: ignore
+    from redact import redact_text  # type: ignore
 
 # ---------------------------------------------------------------------------
 # توافق Enigma2
@@ -47,6 +50,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self.title_text = kwargs.pop("title", "")
         self.items: List[Any] = []
         self.model: Dict[str, Any] = {}
+        self._background_threads: List[threading.Thread] = []
+        self._ui_timers: List[Any] = []
+        self.last_message: str = ""
         self._enigma = ENIGMA2_AVAILABLE and session is not None
         if ENIGMA2_AVAILABLE:
             try:
@@ -249,7 +255,11 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             handler = getattr(self, "handle_" + direction, None)
             if callable(handler):
                 return handler()
-            lst = self["list"] if "list" in self else None  # type: ignore[index]
+            try:
+                lst = self["list"]  # type: ignore[index]
+            except Exception as exc:  # noqa: BLE001 - خارج Enigma2 لا مكوّن قائمة
+                log_exception("_key_direction list component", exc)
+                lst = None
             method = getattr(lst, direction, None) if lst is not None else None
             if callable(method):
                 return method()
@@ -259,6 +269,112 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def refresh(self) -> None:  # pragma: no cover - يُعاد تعريفه
         pass
+
+    # ------------------------------------------------------------------
+    # عمل في الخلفية + رسائل
+    # ------------------------------------------------------------------
+    def run_background(self, work: Callable[[], Any],
+                       on_done: Callable[[Any, Optional[BaseException]], None],
+                       executor: Any = None) -> Any:
+        """تشغيل `work` بعيداً عن خيط الواجهة ثم `on_done(result, exc)`.
+
+        `executor` قابل للحقن للاختبارات: دالة تأخذ job وتنفّذها (متزامنة
+        مثلاً `lambda fn: fn()`) أو كائن له `submit`. الافتراضي خيط منفصل.
+        عند توفر enigma يُسلَّم الإكمال عبر `eTimer` إلى خيط الواجهة،
+        وإلا يُستدعى مباشرة.
+        """
+        return run_background(self, work, on_done, executor=executor)
+
+    def join_background(self, timeout: Optional[float] = None) -> None:
+        """انتظار خيوط الخلفية (للاختبارات/الإغلاق النظيف)."""
+        for thread in list(self._background_threads):
+            thread.join(timeout)
+        self._background_threads = [t for t in self._background_threads if t.is_alive()]
+
+    # اسم بديل واضح للاختبارات
+    wait_idle = join_background
+
+    def show_message(self, title: str, text: str) -> bool:
+        """رسالة منقّحة للمستخدم؛ تُحفظ في `last_message` وتُعرض إن أمكن."""
+        self.last_message = redact_text("%s\n%s" % (title, text)) if title else redact_text(text)
+        return show_message(getattr(self, "session", None), title, text)
+
+
+def show_message(session: Any, title: str, text: str) -> bool:
+    """عرض MessageBox منقّح إن توفرت جلسة Enigma2؛ يعيد هل عُرض فعلاً."""
+    if session is None or not callable(getattr(session, "open", None)):
+        return False
+    try:
+        from Screens.MessageBox import MessageBox
+    except Exception as exc:  # noqa: BLE001
+        log_exception("show_message MessageBox import", exc)
+        return False
+    body = redact_text("%s\n%s" % (title, text)) if title else redact_text(text)
+    try:
+        session.open(MessageBox, body[:1800], getattr(MessageBox, "TYPE_INFO", 1))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log_exception("show_message MessageBox open", exc)
+        return False
+
+
+def _deliver_on_ui_thread(screen: Any, deliver: Callable[[], None]) -> bool:
+    """تسليم callback إلى خيط واجهة Enigma2 عبر eTimer إن توفر."""
+    try:
+        from enigma import eTimer  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        if ENIGMA2_AVAILABLE:
+            log_exception("eTimer import", exc)
+        return False
+    try:
+        timer = eTimer()
+        timer.timeout.connect(deliver)
+        timers = getattr(screen, "_ui_timers", None)
+        if isinstance(timers, list):
+            timers.append(timer)  # منع جمع القمامة قبل الإطلاق
+        try:
+            timer.start(0, True)  # single-shot
+        except TypeError:
+            timer.start(0)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log_exception("eTimer deliver", exc)
+        return False
+
+
+def run_background(screen: Any, work: Callable[[], Any],
+                   on_done: Callable[[Any, Optional[BaseException]], None],
+                   executor: Any = None) -> Any:
+    """تنفيذ `work` في الخلفية (لا على خيط الواجهة) ثم إشعار `on_done`."""
+
+    def job() -> None:
+        try:
+            result, exc = work(), None
+        except BaseException as err:  # noqa: BLE001 - يُسلَّم للشاشة لعرضه منقّحاً
+            result, exc = None, err
+
+        def deliver() -> None:
+            try:
+                on_done(result, exc)
+            except Exception as done_exc:  # noqa: BLE001
+                log_exception("run_background on_done:%s" % screen.__class__.__name__, done_exc,
+                              show_message=True, session=getattr(screen, "session", None))
+
+        if not _deliver_on_ui_thread(screen, deliver):
+            deliver()
+
+    if executor is not None:
+        submit = getattr(executor, "submit", None)
+        if callable(submit):
+            return submit(job)
+        return executor(job)
+    thread = threading.Thread(target=job, daemon=True,
+                              name="MultiPortalPlayer-%s" % screen.__class__.__name__)
+    threads = getattr(screen, "_background_threads", None)
+    if isinstance(threads, list):
+        threads.append(thread)
+    thread.start()
+    return thread
 
 
 def _dispatch_key(screen: Any, key: str) -> Any:
@@ -289,7 +405,8 @@ def _install_action_map(screen: Any) -> None:
     try:
         from Components.ActionMap import ActionMap
     except Exception as exc:  # noqa: BLE001
-        log_exception("ActionMap import", exc)
+        if ENIGMA2_AVAILABLE:  # خارج Enigma2 غيابه متوقّع، لا ضجيج في السجل
+            log_exception("ActionMap import", exc)
         return
 
     keys = ("ok", "cancel", "red", "green", "yellow", "blue", "up", "down", "left", "right", "menu", "info")
@@ -328,11 +445,11 @@ def _set_component_text(screen: Any, name: str, value: Any) -> None:
     try:
         setter = getattr(component, "setText", None)
         if callable(setter):
-            setter(str(value))
+            setter(redact_text(value))
             return
         setter = getattr(component, "set_string", None)
         if callable(setter):
-            setter(str(value))
+            setter(redact_text(value))
             return
         # ScrollLabel بعض الصور يستخدم setText؛ لا نفترض أي attribute آخر
     except Exception as exc:  # noqa: BLE001
@@ -344,7 +461,7 @@ def _item_text(item: Any) -> str:
     if item is None:
         return ""
     if isinstance(item, str):
-        return item
+        return redact_text(item)
     if isinstance(item, (tuple, list)):
         return " - ".join(_item_text(x) for x in item if x not in (None, ""))
     if isinstance(item, dict):
@@ -352,8 +469,8 @@ def _item_text(item: Any) -> str:
         kind = item.get("kind") or item.get("type") or item.get("source_type") or ""
         extra = item.get("url") or item.get("category") or item.get("group") or ""
         parts = [str(x) for x in (name, kind, extra) if x not in (None, "")]
-        return " - ".join(parts) if parts else str(item)
-    return str(item)
+        return redact_text(" - ".join(parts)) if parts else redact_text(item)
+    return redact_text(item)
 
 
 def _ensure_components(screen: Any, xml: str) -> None:
@@ -404,4 +521,5 @@ def _ensure_components(screen: Any, xml: str) -> None:
             append_log("_ensure_components", "no component created for name=%r" % name)
 
 
-__all__ = ["SafeScreen", "ENIGMA2_AVAILABLE", "_set_component_text"]
+__all__ = ["SafeScreen", "ENIGMA2_AVAILABLE", "_set_component_text",
+           "run_background", "show_message"]

@@ -11,6 +11,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from MultiPortalPlayer.models import Source, SourceType  # noqa: E402
 from MultiPortalPlayer.providers.media import MediaItem, MediaKind  # noqa: E402
+from MultiPortalPlayer import search as search_mod  # noqa: E402
 from MultiPortalPlayer.search import (  # noqa: E402
     ANY_KIND, SearchEngine, SearchQuery, SavedFilter, SavedFilterStore, filter_items,
     match_item, normalize_kind,
@@ -218,6 +219,32 @@ class TestSavedFilters(unittest.TestCase):
                 fh.write("{ bad json ")
             store = SavedFilterStore(p)
             self.assertEqual(store.list(), [])
+
+
+class TestSearchSafety(unittest.TestCase):
+    def test_source_errors_redacted(self):
+        class LeakyProvider(FakeProvider):
+            def live_streams(self, category_id=None):
+                raise RuntimeError(
+                    "failed http://host.example/get.php?username=u1&password=SECRET1 "
+                    "token=SECRET2")
+        eng = SearchEngine([LeakyProvider(sid="b")])
+        res = eng.search(SearchQuery(kind="live"))
+        self.assertEqual(len(res.errors), 1)
+        self.assertNotIn("SECRET1", res.errors[0].error)
+        self.assertNotIn("SECRET2", res.errors[0].error)
+        self.assertNotIn("u1", res.errors[0].error)
+
+    def test_fetch_text_rejects_non_http_scheme(self):
+        for url in ("ftp://x.example/list.m3u", "file:///etc/passwd"):
+            with self.assertRaises(ValueError):
+                search_mod._fetch_text(url)
+
+    def test_saved_filters_file_is_0600(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "filters.json")
+            SavedFilterStore(path).save("X", {"kind": "live"})
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

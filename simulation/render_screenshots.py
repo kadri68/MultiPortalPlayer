@@ -181,7 +181,7 @@ def _screenshots_from_report(report: Dict[str, Any]) -> List[Dict[str, Any]]:
             "title": "الترجمة الاحترافية",
             "subtitle": "SubDL - مدمجة/خارجية - SRT/VTT/ASS->SRT - تأخير/حجم/لون/موضع",
             "lines": sub_lines,
-            "footer": "SubDL key افتراضي + تجاوز - إعدادات خارجية",
+            "footer": "SubDL key من ملف subdl_key.txt - إعدادات خارجية",
         },
         {
             "id": "04_about",

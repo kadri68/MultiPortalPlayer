@@ -7,12 +7,14 @@
 	<widget name="cover" position="1540,120" size="320,420" alphatest="on" scale="1" />
 	<!-- تبويبات -->
 	<widget name="tabs" position="60,110" size="1460,60" font="Regular;32" foregroundColor="#E94560" halign="left" />
+	<!-- حالة التحميل/الخطأ -->
+	<widget name="status" position="1540,560" size="320,300" font="Regular;28" foregroundColor="#E94560" valign="top" />
 	<!-- قائمة المحتوى -->
-	<widget name="list" position="60,200" size="1460,760" scrollbarMode="showOnDemand"
+	<widget name="list" position="60,200" size="1460,700" scrollbarMode="showOnDemand"
 		font="Regular;32" itemHeight="72" backgroundColor="#1A1A2E" />
-	<!-- شريط البحث -->
-	<eLabel text="بحث" position="60,990" size="120,50" font="Regular;28" foregroundColor="#A0A0B0" valign="center" />
-	<widget name="search" position="200,985" size="800,56" font="Regular;30" backgroundColor="#16213E" foregroundColor="#EAEAEA" />
-	<!-- تلميحات -->
-	<eLabel text="OK: تشغيل    RED: استئناف    GREEN: بدء من البداية    BLUE: ترجمة    INFO: تفاصيل" position="1050,990" size="830,50" font="Regular;26" foregroundColor="#A0A0B0" halign="right" valign="center" />
+	<!-- التصنيف الحالي -->
+	<eLabel text="التصنيف" position="60,920" size="160,50" font="Regular;28" foregroundColor="#A0A0B0" valign="center" />
+	<widget name="search" position="230,915" size="770,56" font="Regular;30" backgroundColor="#16213E" foregroundColor="#EAEAEA" />
+	<!-- تلميحات تعكس الفعل الحقيقي -->
+	<eLabel text="OK: تشغيل/حلقات    GREEN: تبويب    YELLOW: تصنيف    RED: مفضلة    BLUE: ترجمة    INFO: تفاصيل    EXIT: رجوع" position="60,990" size="1800,50" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
 </screen>

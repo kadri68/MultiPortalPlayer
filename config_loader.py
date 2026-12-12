@@ -11,7 +11,11 @@
     - رابط مجرّد: `http://portal.example/c` أو `http://x/list.m3u8` أو `/path/list.m3u`
     - `name | url`
     - `name | type | url | mac | token | profile | username | password | epg_url`
+      (الحقول الفارغة تحفظ مواضعها: `name | xtream | url | | | | user | pass`)
     - `type | url | mac` (بدون اسم)
+    - حساب Xtream: `host|username|password` (يُضاف `http://` إن غاب المخطط)،
+      أو رابط `get.php`/`player_api.php` مع `username`/`password` في الاستعلام
+    - بوابة Stalker: `portal|MAC` أو `MAC|portal`
     - أزواج `key=value` مفصولة بفواصل/مسافات: `name=Foo portal=http://x mac=00:1A:79:.. type=stalker`
     - التعليقات تبدأ بـ `#` أو `;` أو `//`، والأسطر الفارغة تُتجاهل.
 * اكتشاف نوع المصدر تلقائياً عند غياب `type`.
@@ -25,12 +29,15 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 try:  # الاستيراد كحزمة (Enigma2) أو كوحدة مستقلة
     from .models import Source, SourceType, _SOURCE_KEY_ALIASES, is_valid_mac, normalize_mac
+    from .redact import read_file_limited
 except ImportError:  # pragma: no cover
     from models import Source, SourceType, _SOURCE_KEY_ALIASES, is_valid_mac, normalize_mac  # type: ignore
+    from redact import read_file_limited  # type: ignore
 
 __all__ = [
     "load_sources",
@@ -47,7 +54,12 @@ __all__ = [
     "JSON_EXTENSIONS",
     "TXT_EXTENSIONS",
     "M3U_EXTENSIONS",
+    "MAX_CONFIG_FILE_BYTES",
+    "parse_xtream_api_url",
+    "deduplicate_sources",
 ]
+
+MAX_CONFIG_FILE_BYTES = 10 * 1024 * 1024
 
 JSON_EXTENSIONS = (".json",)
 TXT_EXTENSIONS = (".txt", ".list", ".src", ".cfg", ".conf")
@@ -70,6 +82,74 @@ _TYPE_TOKENS = {
 _KV_KEYS = set(_SOURCE_KEY_ALIASES.keys()) | {"disabled"}
 
 _KV_ALIAS_TO_CANON = dict(_SOURCE_KEY_ALIASES)
+
+
+_XTREAM_API_PATHS = ("get.php", "player_api.php")
+_HOST_LIKE_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}"
+    r"(?::\d{1,5})?(?:/[^\s]*)?$"
+    r"|^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/[^\s]*)?$"
+    r"|^localhost(?::\d{1,5})?(?:/[^\s]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_host_like(text: Optional[str]) -> bool:
+    """مضيف بلا مخطط مثل example.com:8080 أو 1.2.3.4:8080/c (بلا مسافات)."""
+    if not text:
+        return False
+    value = str(text).strip()
+    return bool(value) and " " not in value and bool(_HOST_LIKE_RE.match(value))
+
+
+def parse_xtream_api_url(url: Optional[str]) -> Optional[Dict[str, str]]:
+    """
+    اكتشاف رابط Xtream من نوع get.php/player_api.php مع username/password.
+
+    يُعاد {server, username, password} حيث server هو الأصل + أي بادئة مسار
+    قبل get.php، أو None إن لم يكن الرابط بهذه الصيغة.
+    """
+    if not url or not isinstance(url, str):
+        return None
+    text = url.strip().strip("\"'")
+    if _is_host_like(text.split("?", 1)[0]):
+        text = "http://" + text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    path = parts.path or ""
+    leaf = path.rstrip("/").rsplit("/", 1)[-1].lower()
+    if leaf not in _XTREAM_API_PATHS:
+        return None
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    username = query.get("username") or query.get("user") or query.get("login")
+    password = query.get("password") or query.get("pass") or query.get("pwd")
+    if not username or not password:
+        return None
+    prefix = path[: len(path) - len(leaf)].rstrip("/")
+    server = "%s://%s%s" % (parts.scheme.lower(), parts.netloc, prefix)
+    return {
+        "server": server,
+        "username": unquote_plus(str(username)),
+        "password": unquote_plus(str(password)),
+    }
+
+
+def _ensure_http_scheme(url: Optional[str]) -> Optional[str]:
+    """إضافة http:// لمضيف بلا مخطط؛ المسارات المحلية والروابط الكاملة كما هي."""
+    if not url:
+        return url
+    text = str(url).strip()
+    if _URL_SCHEME_RE.match(text) or text.startswith(("/", "~", ".")):
+        return text
+    if re.match(r"^[a-zA-Z]:[\\/]", text):
+        return text
+    if _is_host_like(text):
+        return "http://" + text
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +211,8 @@ def detect_source_type(data: Dict[str, Any], url: Optional[str] = None) -> Sourc
     url = url if url is not None else (
         data.get("url") or data.get("portal") or data.get("server") or data.get("host") or data.get("m3u_url")
     )
+    if isinstance(url, str) and parse_xtream_api_url(url):
+        return SourceType.XTREAM
     mac = data.get("mac") or data.get("mac_address")
     username = data.get("username") or data.get("user") or data.get("login")
     password = data.get("password") or data.get("pass") or data.get("pwd")
@@ -155,7 +237,37 @@ def detect_source_type(data: Dict[str, Any], url: Optional[str] = None) -> Sourc
 # ---------------------------------------------------------------------------
 
 def source_from_dict(data: Dict[str, Any]) -> Source:
-    """بناء `Source` من قاموس، مع اكتشاف النوع إن لم يُحدَّد."""
+    """بناء `Source` من قاموس، مع اكتشاف النوع إن لم يُحدَّد.
+
+    رابط get.php/player_api.php مع username/password يُفكك إلى خادم Xtream
+    + بيانات دخول (لا يُعامل كقائمة M3U)، والمضيف بلا مخطط يُضاف له http://.
+    """
+    data = dict(data or {})
+    # الرابط قد يأتي بأي اسم بديل
+    raw_url = None
+    url_key = None
+    for key in ("url", "portal", "portal_url", "server", "host", "server_url",
+                "base_url", "m3u_url", "m3u", "playlist_url", "playlist", "link"):
+        if data.get(key):
+            raw_url = data[key]
+            url_key = key
+            break
+    explicit_type = SourceType.from_value(
+        data.get("type") or data.get("kind") or data.get("source_type") or data.get("provider"))
+    xtream = parse_xtream_api_url(raw_url) if isinstance(raw_url, str) else None
+    if xtream and explicit_type in (SourceType.UNKNOWN, SourceType.M3U, SourceType.XTREAM):
+        if url_key:
+            data[url_key] = xtream["server"]
+        data["url"] = xtream["server"]
+        if not (data.get("username") or data.get("user") or data.get("login")):
+            data["username"] = xtream["username"]
+        if not (data.get("password") or data.get("pass") or data.get("pwd")):
+            data["password"] = xtream["password"]
+        data["type"] = SourceType.XTREAM.value
+    elif isinstance(raw_url, str):
+        ensured = _ensure_http_scheme(raw_url)
+        if ensured != raw_url and url_key:
+            data[url_key] = ensured
     src = Source.from_dict(data)
     if src.type is SourceType.UNKNOWN:
         src.type = detect_source_type(data, src.url)
@@ -164,6 +276,16 @@ def source_from_dict(data: Dict[str, Any]) -> Source:
 
 def _source_from_url(url: str, name: Optional[str] = None, stype: Optional[str] = None) -> Source:
     url = url.strip().strip('"').strip("'").strip()
+    xtream = parse_xtream_api_url(url)
+    if xtream and SourceType.from_value(stype) in (SourceType.UNKNOWN, SourceType.M3U, SourceType.XTREAM):
+        return source_from_dict({
+            "name": name or _name_from_url(xtream["server"]),
+            "type": SourceType.XTREAM.value,
+            "url": xtream["server"],
+            "username": xtream["username"],
+            "password": xtream["password"],
+        })
+    url = _ensure_http_scheme(url) or url
     inferred = SourceType.from_value(stype) if stype else SourceType.UNKNOWN
     if inferred is SourceType.UNKNOWN:
         if _is_m3u_url(url):
@@ -193,25 +315,72 @@ def _name_from_url(url: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _split_top(line: str, seps: str) -> List[str]:
-    """تقسيم على أحرف الفصل خارج الاقتباسات (single/double)."""
+    """
+    تقسيم على أحرف الفصل خارج الاقتباسات (single/double).
+
+    الاقتباس يفتح فقط في بداية قيمة (بعد `=` أو فاصل أو بداية السطر) حتى
+    لا تُفسَّر فاصلة علوية داخل كلمة مثل O'Brien كبداية اقتباس، والهروب
+    `\\"` داخل الاقتباس لا يغلقه. القيم المقتبسة تحفظ المسافات و`#`
+    والفواصل و`|` كما هي.
+    """
     parts: List[str] = []
     buf: List[str] = []
     quote: Optional[str] = None
-    for ch in line:
+    i = 0
+    while i < len(line):
+        ch = line[i]
         if quote:
             buf.append(ch)
+            if ch == "\\" and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = None
-        elif ch in ('"', "'"):
-            quote = ch
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            prev = "".join(buf).rstrip()
+            if not prev or prev[-1] in "=:([":
+                quote = ch
             buf.append(ch)
-        elif ch in seps:
+            i += 1
+            continue
+        if ch in seps:
             parts.append("".join(buf))
             buf = []
-        else:
-            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
     parts.append("".join(buf))
     return parts
+
+
+def _strip_inline_comment(line: str) -> str:
+    """حذف تعليق آخر السطر ` #...` دون قطع `#` داخل اقتباس أو داخل رابط/قيمة بلا مسافة."""
+    quote: Optional[str] = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(line):
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            prev = line[:i].rstrip()
+            if not prev or prev[-1] in "=:([":
+                quote = ch
+            i += 1
+            continue
+        if ch == "#" and i > 0 and line[i - 1] in " \t":
+            return line[:i].rstrip()
+        i += 1
+    return line
 
 
 def _unquote(value: str) -> str:
@@ -273,111 +442,155 @@ def _truthy(value: Any) -> bool:
 
 def _source_from_parts(parts: List[str]) -> Optional[Source]:
     """
-    بناء مصدر من حقول مفصولة بـ `|`.
+    بناء مصدر من حقول مفصولة بـ `|`. الحقول الفارغة تحفظ مواضعها.
 
-    الترتيب الثابت (بعد الاسم الاختياري):
-    `name | type | url | mac | token | profile | username | password | epg_url`
-    مع اكتشاف تلقائي: إن كان الحقل رمز نوع → نوع؛ إن كان MAC → mac؛
-    إن كان رابطاً → url. الحقول الفارغة تُتجاهل.
+    أشكال مدعومة:
+    * `name | type | url | mac | token | profile | username | password | epg_url`
+    * `type | url | mac | ...` و`name | url | mac | token | ...`
+    * حساب Xtream: `host|username|password` (و`name|host|username|password`
+      عندما يكون المضيف بلا مسار بوابة)، و`xtream | url | username | password`
+    * بوابة Stalker: `portal|MAC` و`MAC|portal`
+    * حقول `key=value` داخل الـ pipe
     """
-    fields = [p.strip().strip('"').strip("'") for p in parts]
-    fields = [f for f in fields if f != ""]
-    if not fields:
+    fields = [_unquote(part.strip()) for part in parts]
+    while fields and fields[-1] == "":
+        fields.pop()
+    if not fields or all(f == "" for f in fields):
         return None
 
-    name: Optional[str] = None
-    stype: Optional[str] = None
-    url: Optional[str] = None
-    mac: Optional[str] = None
-    token: Optional[str] = None
-    profile: Optional[str] = None
-    username: Optional[str] = None
-    password: Optional[str] = None
-    epg_url: Optional[str] = None
+    def build(data: Dict[str, Any]) -> Optional[Source]:
+        clean = {k: v for k, v in data.items() if v not in (None, "")}
+        if not clean.get("name") and not clean.get("url"):
+            return None
+        return source_from_dict(clean)
 
-    positional: List[str] = []
+    def positional(name: Optional[str], stype: Optional[str], rest: List[str]) -> Optional[Source]:
+        """rest = [url, mac, token, profile, username, password, epg_url] بمواضع ثابتة."""
+        padded = list(rest) + [None] * max(0, 7 - len(rest))  # type: ignore[list-item]
+        url, mac, token, profile, username, password, epg_url = padded[:7]
+        return build({
+            "name": name, "type": stype, "url": url, "mac": mac, "token": token,
+            "profile": profile, "username": username, "password": password,
+            "epg_url": epg_url,
+        })
 
-    # key=value داخل الحقول؟
-    kv_pairs: Dict[str, Any] = {}
+    # --- حقول key=value داخل pipe -------------------------------------
+    kv_fields = []
     for f in fields:
-        if "=" in f and not looks_like_url(f):
+        if f and "=" in f and not _STREAM_SCHEME_RE.match(f) \
+                and not f.lower().startswith("file:") and not parse_xtream_api_url(f):
             found = _parse_key_values(f)
             if found:
-                kv_pairs.update(found)
+                kv_fields.append((f, found))
+    non_kv = [f for f in fields if f and f not in [k for k, _ in kv_fields]]
+    if kv_fields and (len(kv_fields) >= 2 or len(non_kv) <= 1):
+        kv_pairs: Dict[str, Any] = {}
+        for _, found in kv_fields:
+            kv_pairs.update(found)
+        name = None
+        url = None
+        mac = None
+        rest: List[str] = []
+        for f in non_kv:
+            if _is_mac_like(f) and mac is None:
+                mac = f
+            elif (looks_like_url(f) or _is_host_like(f)) and url is None:
+                url = f
+            elif name is None:
+                name = f
+            else:
+                rest.append(f)
+        data = dict(kv_pairs)
+        for key, value in (("name", name), ("url", url), ("mac", mac)):
+            if value is not None:
+                data.setdefault(key, value)
+        for key in ("token", "profile", "username", "password", "epg_url"):
+            if rest:
+                data.setdefault(key, rest.pop(0))
+        return build(data)
 
-    if kv_pairs:
-        # تحويل الحقول غير key=value كاسم/رابط إضافي
-        for f in fields:
-            if "=" in f and not looks_like_url(f) and _parse_key_values(f):
-                continue
-            positional.append(f)
-    else:
-        positional = list(fields)
+    # --- portal|MAC و MAC|portal ---------------------------------------
+    if len(fields) == 2 and all(fields):
+        a, b = fields
+        if _is_mac_like(a) and (looks_like_url(b) or _is_host_like(b)):
+            return build({"type": "stalker", "url": b, "mac": a})
+        if _is_mac_like(b) and (looks_like_url(a) or _is_host_like(a)):
+            return build({"type": "stalker", "url": a, "mac": b})
 
-    # اكتشاف ذكي على الحقول الموضعية
-    rest: List[str] = []
-    for f in positional:
-        if _is_type_token(f) and stype is None and not _is_mac_like(f):
-            stype = f
-            continue
+    # --- host|username|password ----------------------------------------
+    if len(fields) == 3 and all(fields) and not any(_is_type_token(f) for f in fields):
+        host, username, password = fields
+        if ((looks_like_url(host) or _is_host_like(host))
+                and not _is_mac_like(username) and not _is_mac_like(password)
+                and not looks_like_url(username) and not looks_like_url(password)):
+            return build({"type": "xtream", "url": host,
+                          "username": username, "password": password})
+
+    # --- ترتيب ثابت مع رمز نوع ------------------------------------------
+    name: Optional[str] = None
+    stype: Optional[str] = None
+    rest: Optional[List[str]] = None
+    if _is_type_token(fields[0]):
+        stype, rest = fields[0], fields[1:]
+    elif len(fields) >= 2 and _is_type_token(fields[1]):
+        name, stype, rest = fields[0] or None, fields[1], fields[2:]
+    if stype is not None and rest is not None:
+        url = rest[0] if rest else None
+        tail = rest[1:]
+        if SourceType.from_value(stype) is SourceType.XTREAM and len(tail) in (2, 3) \
+                and all(tail) and not _is_mac_like(tail[0]):
+            # صيغة قصيرة: xtream | url | username | password [| epg]
+            return build({"name": name, "type": stype, "url": url,
+                          "username": tail[0], "password": tail[1],
+                          "epg_url": tail[2] if len(tail) == 3 else None})
+        return positional(name, stype, rest)
+
+    # --- name|host|username|password (مضيف بلا مسار بوابة) ---------------
+    if len(fields) == 4 and all(fields) and not _is_mac_like(fields[2]):
+        host = fields[1]
+        if looks_like_url(host) or _is_host_like(host):
+            ensured = _ensure_http_scheme(host) or host
+            path = urlsplit(ensured).path if _URL_SCHEME_RE.match(ensured) else ""
+            if path in ("", "/"):
+                return build({"name": fields[0], "type": "xtream", "url": host,
+                              "username": fields[2], "password": fields[3]})
+
+    # --- name | url | mac | token | profile | username | password | epg --
+    if len(fields) >= 2 and not _is_mac_like(fields[0]) \
+            and (looks_like_url(fields[1]) or _is_host_like(fields[1])):
+        return positional(fields[0] or None, None, fields[1:])
+
+    # --- url | mac | token | profile | username | password | epg --------
+    if looks_like_url(fields[0]) or _is_host_like(fields[0]):
+        return positional(None, None, fields)
+
+    # --- MAC | portal | token | profile ---------------------------------
+    if _is_mac_like(fields[0]) and len(fields) >= 2 \
+            and (looks_like_url(fields[1]) or _is_host_like(fields[1])):
+        tail = fields[2:] + [None] * max(0, 2 - len(fields[2:]))  # type: ignore[list-item]
+        return build({"type": "stalker", "url": fields[1], "mac": fields[0],
+                      "token": tail[0], "profile": tail[1]})
+
+    # --- سقوط أخير: اكتشاف ذكي على الحقول غير الفارغة -------------------
+    nonempty = [f for f in fields if f]
+    mac = None
+    url = None
+    name = None
+    rest = []
+    for f in nonempty:
         if _is_mac_like(f) and mac is None:
             mac = f
-            continue
-        rest.append(f)
-
-    # الاسم الأول إن لم يكن رابطاً/MAC/نوعاً
-    if rest and not looks_like_url(rest[0]):
-        name = rest.pop(0)
-    # الاسم قد يكون رقماً... نتركه
-
-    # أول حقل باقٍ يبدو رابطاً → url
-    for i, f in enumerate(rest):
-        if looks_like_url(f):
+        elif (looks_like_url(f) or _is_host_like(f)) and url is None:
             url = f
-            rest.pop(i)
-            break
-    # إن بقي أول حقل ولم يُستهلك ولم نلتقط url → اعتبره url
-    if url is None and rest:
-        url = rest.pop(0)
-
-    # البقية بالترتيب الثابت
-    if mac is None and rest:
-        mac = rest.pop(0)
-    if token is None and rest:
-        token = rest.pop(0)
-    if profile is None and rest:
-        profile = rest.pop(0)
-    if username is None and rest:
-        username = rest.pop(0)
-    if password is None and rest:
-        password = rest.pop(0)
-    if epg_url is None and rest:
-        epg_url = rest.pop(0)
-
-    data: Dict[str, Any] = dict(kv_pairs)
-    data.setdefault("name", name)
-    if stype and "type" not in data:
-        data["type"] = stype
-    # لا نستبدل قيم key=value الصريحة
-    if url is not None:
-        data.setdefault("url", url)
-    if mac is not None:
-        data.setdefault("mac", mac)
-    if token is not None:
-        data.setdefault("token", token)
-    if profile is not None:
-        data.setdefault("profile", profile)
-    if username is not None:
-        data.setdefault("username", username)
-    if password is not None:
-        data.setdefault("password", password)
-    if epg_url is not None:
-        data.setdefault("epg_url", epg_url)
-
-    if data.get("name") in (None, "") and not data.get("url"):
-        return None
-    return source_from_dict(data)
-
+        elif name is None:
+            name = f
+        else:
+            rest.append(f)
+    data = {"name": name, "url": url, "mac": mac}
+    for key in ("token", "profile", "username", "password", "epg_url"):
+        if rest:
+            data[key] = rest.pop(0)  # type: ignore[assignment]
+    return build(data)  # type: ignore[arg-type]
 
 def parse_source_line(line: str) -> Optional[Source]:
     """تحليل سطر واحد من ملف TXT إلى `Source` (أو None إن لم يكن صالحاً)."""
@@ -389,14 +602,18 @@ def parse_source_line(line: str) -> Optional[Source]:
     # تعليقات
     if raw.startswith("#") or raw.startswith(";") or raw.startswith("//"):
         return None
-    # 剥离行尾注释: ` #...` (المسافة قبل #؛ لا يُمس جزء #fragment داخل الرابط)
-    raw = re.sub(r"\s+#.*$", "", raw).strip()
+    # تعليق آخر السطر ` #...` دون قطع # داخل اقتباس أو رابط
+    raw = _strip_inline_comment(raw).strip()
     if not raw:
         return None
 
     # شكل pipe `name | type | url | ...`
     if "|" in raw:
-        return _source_from_parts(raw.split("|"))
+        return _source_from_parts(_split_top(raw, "|"))
+
+    # رابط Xtream get.php/player_api.php (حتى بلا مخطط) قبل أي تحليل آخر
+    if parse_xtream_api_url(_unquote(raw)):
+        return _source_from_url(_unquote(raw))
 
     low = raw.lower()
     starts_as_url = bool(_STREAM_SCHEME_RE.match(raw)) or low.startswith("file:")
@@ -489,9 +706,8 @@ def parse_json_sources(text_or_obj: Union[str, Dict[str, Any], List[Any]]) -> Li
 # ---------------------------------------------------------------------------
 
 def _read_text(path: str) -> str:
-    """قراءة ملف نصي بترميز UTF-8 (مع BOM) وسقوط آمن لـ latin-1."""
-    with open(path, "rb") as fh:
-        raw = fh.read()
+    """قراءة ملف إعدادات بحد 10MB، UTF-8 (مع BOM) وسقوط آمن لـ latin-1."""
+    raw = read_file_limited(path, MAX_CONFIG_FILE_BYTES)
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -532,9 +748,8 @@ def load_sources(path: Union[str, os.PathLike]) -> List[Source]:
     if low.endswith(JSON_EXTENSIONS):
         return load_sources_from_json(p)
     if low.endswith(M3U_EXTENSIONS):
-        text = _read_text(p)
-        if looks_like_m3u(text) or True:  # امتداد m3u → مصدر m3u
-            return [Source(name=_name_from_url(p), type=SourceType.M3U, url=os.path.abspath(p))]
+        # امتداد m3u → مصدر m3u دون قراءة القائمة كاملة (قد تتجاوز حد ملفات الإعدادات)
+        return [Source(name=_name_from_url(p), type=SourceType.M3U, url=os.path.abspath(p))]
     return load_sources_from_txt(p)
 
 
@@ -580,7 +795,15 @@ def deduplicate_sources(sources: List[Source]) -> List[Source]:
     seen = set()
     out: List[Source] = []
     for src in sources:
-        k = (src.type.value, (src.url or "").rstrip("/").lower(), (src.mac or "").upper(), (src.username or "").lower())
+        k = (
+            src.type.value,
+            (src.url or "").rstrip("/").lower(),
+            (src.mac or "").upper(),
+            (src.username or "").lower(),
+            src.password or "",
+            src.token or "",
+            src.profile or "",
+        )
         if k in seen:
             continue
         seen.add(k)

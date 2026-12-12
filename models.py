@@ -68,8 +68,13 @@ def _slug(text: str) -> str:
     return text or "source"
 
 
-def _stable_id(name: str, url: Optional[str], mac: Optional[str]) -> str:
-    base = "|".join([name or "", url or "", mac or ""])
+def _stable_id(name: str, url: Optional[str], mac: Optional[str],
+               username: Optional[str] = None, password: Optional[str] = None,
+               token: Optional[str] = None, profile: Optional[str] = None) -> str:
+    # بيانات الحساب تدخل في بصمة المعرّف فقط (hash) حتى لا تتصادم حسابات
+    # مختلفة على نفس المضيف/الاسم؛ لا تظهر القيم نفسها في المعرّف.
+    base = "|".join([name or "", url or "", mac or "", username or "",
+                     password or "", token or "", profile or ""])
     digest = hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
     return "%s-%s" % (_slug(name), digest)
 
@@ -264,7 +269,8 @@ class Source:
         if not self.name:
             self.name = self._derive_name()
         if not self.id:
-            self.id = _stable_id(self.name, self.url, self.mac)
+            self.id = _stable_id(self.name, self.url, self.mac, self.username,
+                                 self.password, self.token, self.profile)
         if self.extra is None:
             self.extra = {}
 
@@ -282,7 +288,8 @@ class Source:
     @property
     def key(self) -> str:
         """مفتاح فريد مختصر للمصدر (للتخزين والمفضلة)."""
-        return self.id or _stable_id(self.name, self.url, self.mac)
+        return self.id or _stable_id(self.name, self.url, self.mac, self.username,
+                                     self.password, self.token, self.profile)
 
     def _derive_name(self) -> str:
         if self.url:

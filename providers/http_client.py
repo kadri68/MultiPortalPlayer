@@ -22,17 +22,22 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, TypeVar
 
 try:
+    from ..redact import read_limited, redact_url, validate_http_url
     from .errors import (AuthenticationError, NetworkError, NotFoundError,
                          ParseError, ProviderError, ProviderTimeoutError,
                          ProviderUnavailableError)
 except ImportError:  # pragma: no cover
+    from redact import read_limited, redact_url, validate_http_url  # type: ignore
     from errors import (AuthenticationError, NetworkError, NotFoundError,  # type: ignore
                         ParseError, ProviderError, ProviderTimeoutError,
                         ProviderUnavailableError)
 
-__all__ = ["Response", "request", "get_json", "get_bytes", "run_async", "DEFAULT_USER_AGENT"]
+__all__ = ["Response", "request", "get_json", "get_bytes", "run_async",
+           "DEFAULT_USER_AGENT", "DEFAULT_MAX_BYTES"]
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) MultiPortalPlayer/1.0"
+# سقف افتراضي لحجم أي استجابة (قوائم/JSON) حتى لا تستنزف بوابة معادية ذاكرة الجهاز.
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024  # 64MB
 
 T = TypeVar("T")
 
@@ -100,8 +105,23 @@ def request(url: str, *, method: str = "GET", headers: Optional[Dict[str, str]] 
             body: Optional[bytes] = None, timeout: float = 15.0, retries: int = 2,
             backoff: float = 0.4, user_agent: Optional[str] = None,
             verify_tls: bool = True, provider: Optional[str] = None,
+            max_bytes: Optional[int] = DEFAULT_MAX_BYTES,
             sleep: Callable[[float], None] = time.sleep) -> Response:
-    """طلب HTTP متزامن مع مهلات + إعادة محاولة. يرفع `ProviderError` متخصصاً."""
+    """طلب HTTP متزامن مع مهلات + إعادة محاولة. يرفع `ProviderError` متخصصاً.
+
+    أمان: يُرفض أي مخطط غير http/https قبل أي اتصال، وتُقرأ الاستجابة
+    مجزأة بسقف ``max_bytes`` (افتراضي 64MB، مع فحص Content-Length أولاً).
+    كل رسائل الأخطاء والروابط المخزنة منقّحة من الأسرار.
+    """
+    try:
+        url = validate_http_url(url)
+    except ValueError as exc:
+        raise ProviderError(str(exc), provider=provider, url=url) from exc
+    if max_bytes is None:
+        max_bytes = DEFAULT_MAX_BYTES
+    if int(max_bytes) <= 0:
+        raise ProviderError("max_bytes يجب أن يكون موجباً", provider=provider, url=url)
+    max_bytes = int(max_bytes)
     hdrs = {"User-Agent": user_agent or DEFAULT_USER_AGENT}
     if headers:
         hdrs.update(headers)
@@ -118,10 +138,22 @@ def request(url: str, *, method: str = "GET", headers: Optional[Dict[str, str]] 
         req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:  # nosec B310
-                raw = resp.read()
+                final_url = resp.geturl() or url
+                try:
+                    validate_http_url(final_url)
+                except ValueError as exc:  # إعادة توجيه لمخطط غير مسموح
+                    raise ProviderError(str(exc), provider=provider, url=final_url) from exc
+                try:
+                    raw = read_limited(resp, max_bytes)
+                except ValueError as exc:  # تجاوز سقف الحجم: لا إعادة محاولة
+                    raise ProviderError(str(exc), provider=provider, url=url) from exc
                 resp_headers = {k: v for k, v in resp.headers.items()}
                 status = getattr(resp, "status", resp.getcode())
-                return Response(status=int(status or 200), headers=resp_headers, body=raw, url=resp.geturl() or url)
+                # الرابط النهائي مخزن منقّحاً (قد يحمل بيانات اعتماد بعد توجيه).
+                return Response(status=int(status or 200), headers=resp_headers,
+                                body=raw, url=redact_url(final_url))
+        except ProviderError:
+            raise
         except urllib.error.HTTPError as exc:
             err = _from_http_status(getattr(exc, "code", None), url, provider, cause=exc)
             try:

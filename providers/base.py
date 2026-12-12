@@ -13,11 +13,11 @@ from typing import Any, Callable, Dict, Optional, TypeVar
 try:
     from ..models import Source, SourceType
     from .errors import ProviderError
-    from .http_client import DEFAULT_USER_AGENT, run_async
+    from .http_client import DEFAULT_MAX_BYTES, DEFAULT_USER_AGENT, run_async
 except ImportError:  # pragma: no cover
     from models import Source, SourceType  # type: ignore
     from providers.errors import ProviderError  # type: ignore
-    from providers.http_client import DEFAULT_USER_AGENT, run_async  # type: ignore
+    from providers.http_client import DEFAULT_MAX_BYTES, DEFAULT_USER_AGENT, run_async  # type: ignore
 
 T = TypeVar("T")
 
@@ -29,7 +29,8 @@ class BaseProvider:
 
     def __init__(self, source: Source, *, timeout: float = 15.0, retries: int = 2,
                  user_agent: Optional[str] = None, verify_tls: bool = True,
-                 headers: Optional[Dict[str, str]] = None) -> None:
+                 headers: Optional[Dict[str, str]] = None,
+                 max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         if source is None:
             raise ProviderError("source مطلوب", provider=self.provider_type)
         self.source = source
@@ -38,6 +39,7 @@ class BaseProvider:
         self.user_agent = user_agent or source.user_agent or DEFAULT_USER_AGENT
         self.verify_tls = verify_tls
         self.base_headers: Dict[str, str] = dict(headers or {})
+        self.max_bytes = int(max_bytes)  # سقف حجم استجابة HTTP (افتراضي 64MB)
 
     # ------------------------------------------------------------------
     @property
@@ -62,6 +64,7 @@ class BaseProvider:
             "user_agent": self.user_agent,
             "verify_tls": self.verify_tls,
             "provider": self.provider_type,
+            "max_bytes": self.max_bytes,
         }
 
     # ------------------------------------------------------------------

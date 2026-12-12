@@ -18,9 +18,9 @@ from __future__ import annotations
 import io
 import json
 import os
-import os
 import re
 import subprocess
+import threading
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -30,15 +30,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 try:
     from ..providers.errors import NetworkError, ProviderError, ProviderTimeoutError
     from ..providers.http_client import request as http_request, run_async
+    from ..redact import mask_secret, read_file_limited, redact_text, validate_http_url
 except ImportError:  # pragma: no cover
     from providers.errors import NetworkError, ProviderError, ProviderTimeoutError  # type: ignore
     from providers.http_client import request as http_request, run_async  # type: ignore
+    from redact import mask_secret, read_file_limited, redact_text, validate_http_url  # type: ignore
 
 __all__ = [
     "SubtitleFormat", "SubtitleSource", "SubtitleTrack", "EmbeddedSubtitle", "SubtitleFile",
     "SubtitleSettings", "SubtitleColor", "SubtitlePosition",
     "SubtitleError", "SubDLError", "SubtitleFormatError", "SubtitleToolUnavailable",
-    "SubDLClient", "SubDLResult", "DownloadedSubtitle",
+    "SubDLClient", "SubDLResult", "DownloadedSubtitle", "SUBDL_DEFAULT_API_KEY",
+    "load_subdl_api_key", "SubtitleSettingsStore",
     "detect_format", "parse_timestamp", "format_timestamp", "ms_to_srt",
     "ass_to_srt", "convert_to_srt", "clean_ass_text", "shift_srt", "apply_delay",
     "list_subtitle_files", "find_embedded", "collect_tracks",
@@ -48,8 +51,118 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # SubDL
 # ---------------------------------------------------------------------------
-# مفتاح SubDL الافتراضي (يُغيّر/يُتجاوز عبر الإعدادات أو `SUBDL_API_KEY` أو `api_key=`)
-SUBDL_DEFAULT_API_KEY = "TnGKoIbM2DAwrw9IrYF3OYyMBRqBWr1y"
+# لا مفتاح افتراضي مدمج: وسيط صريح > SUBDL_API_KEY > الإعدادات > ملف TXT (subdl_key.txt)
+SUBDL_DEFAULT_API_KEY = ""
+
+# حدود تحميل الترجمة (حماية ذاكرة/قرص الجهاز من استجابات أو ZIP ضخمة)
+MAX_SUBTITLE_DOWNLOAD_BYTES = 32 * 1024 * 1024
+MAX_SUBTITLE_ZIP_MEMBERS = 100
+MAX_SUBTITLE_FILE_BYTES = 10 * 1024 * 1024
+MAX_SUBTITLE_UNPACKED_BYTES = 32 * 1024 * 1024
+SUBDL_KEY_FILENAMES = ("subdl_key.txt", "subdl.txt", "api_key.txt")
+
+_MISSING_KEY_MESSAGE = (
+    "مفتاح SubDL غير مضبوط: ضع مفتاحك الخاص في ملف subdl_key.txt داخل مجلد بيانات "
+    "الإضافة (سطر واحد بالمفتاح فقط، أو بصيغة SUBDL_API_KEY=المفتاح)، أو عيّن "
+    "متغير البيئة SUBDL_API_KEY، أو حدّد مسار ملف المفتاح عبر SUBDL_API_KEY_FILE."
+)
+
+_PLACEHOLDER_KEYS = {
+    "your_api_key", "your-api-key", "your_key", "api_key", "xxx", "xxxx",
+    "placeholder", "changeme", "change_me",
+}
+_KEY_KV_RE = re.compile(
+    r"^(?:export\s+)?(subdl_api_key|subdl_key|api_key|apikey|api-key|key)\s*[:=]\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_api_key(value: Any) -> str:
+    """تنظيف قيمة مفتاح: اقتباس/تعليق لاحق/فواصل، ورفض القيم النائبة."""
+    text = str(value or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("\"", "'"):
+        text = text[1:-1].strip()
+    else:
+        # تعليق لاحق مفصول بمسافة: KEY # comment
+        text = re.split(r"\s+#", text, maxsplit=1)[0].strip()
+        text = text.split()[0] if text.split() else ""
+        text = text.strip("\"'").rstrip(",;")
+    if not text or text.lower() in _PLACEHOLDER_KEYS:
+        return ""
+    if any(ch in text for ch in "<> \t"):
+        return ""
+    return text
+
+
+def _parse_subdl_key_text(text: str) -> str:
+    """استخراج المفتاح من محتوى TXT: سطر مجرد، أو SUBDL_API_KEY=...، أو api_key: ..."""
+    for raw in str(text or "").lstrip("\ufeff").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";", "//")):
+            continue
+        match = _KEY_KV_RE.match(line)
+        if match:
+            key = _clean_api_key(match.group(2))
+            if key:
+                return key
+            continue
+        if "=" in line or re.match(r"^[A-Za-z_][\w-]*\s*:", line):
+            continue  # زوج key=value آخر غير متعلق بالمفتاح
+        key = _clean_api_key(line)
+        if key:
+            return key
+    return ""
+
+
+def _read_subdl_key_file(path: str) -> str:
+    try:
+        if os.path.isdir(path):
+            for name in SUBDL_KEY_FILENAMES:
+                key = _read_subdl_key_file(os.path.join(path, name))
+                if key:
+                    return key
+            return ""
+        if not os.path.isfile(path):
+            return ""
+        raw = read_file_limited(path, 64 * 1024)
+    except (OSError, ValueError):
+        return ""
+    return _parse_subdl_key_text(raw.decode("utf-8-sig", errors="replace"))
+
+
+def load_subdl_api_key(path: Optional[Union[str, os.PathLike]] = None) -> str:
+    """
+    قراءة مفتاح SubDL من ملف TXT. الأولوية:
+
+    مسار صريح ``path`` > متغير ``SUBDL_API_KEY_FILE`` > مجلد بيانات الإضافة
+    (``storage.get_writable_data_dir``) بأسماء ``subdl_key.txt`` ثم
+    ``subdl.txt`` ثم ``api_key.txt``. يُعاد ``""`` عند غياب أي مفتاح.
+    الصيغ المدعومة: سطر مجرد، ``SUBDL_API_KEY=...``، ``api_key: ...``،
+    تعليقات ``#`` وقيم مقتبسة.
+    """
+    candidates: List[str] = []
+    if path:
+        candidates.append(os.path.expanduser(os.fspath(path)))
+    env_file = os.environ.get("SUBDL_API_KEY_FILE", "").strip()
+    if env_file:
+        candidates.append(os.path.expanduser(env_file))
+    for candidate in candidates:
+        key = _read_subdl_key_file(candidate)
+        if key:
+            return key
+    try:  # استيراد كسول لتجنب دورات الاستيراد
+        try:
+            from ..storage import get_writable_data_dir
+        except ImportError:  # pragma: no cover
+            from storage import get_writable_data_dir  # type: ignore
+        data_dir = get_writable_data_dir(create=False)
+    except Exception:  # noqa: BLE001 - غياب مجلد البيانات يعني ببساطة لا مفتاح
+        return ""
+    for name in SUBDL_KEY_FILENAMES:
+        key = _read_subdl_key_file(os.path.join(data_dir, name))
+        if key:
+            return key
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +352,7 @@ class SubtitleSettings:
     prefer_embedded: bool = False            # تفضيل المدمجة أم الخارجية
     forced_only: bool = False
     subtitle_path: Optional[str] = None
-    # إعدادات SubDL (خارجية/قابلة للتغيير؛ api_key فارغ → الافتراضي)
+    # إعدادات SubDL (خارجية/قابلة للتغيير؛ فارغ → env ثم ملف subdl_key.txt)
     subdl_api_key: Optional[str] = None
     subdl_base_url: str = "https://api.subdl.com/api/v1"
     subdl_language: Optional[str] = None
@@ -285,21 +398,53 @@ class SubtitleSettings:
         self.position = SubtitlePosition(str(position).lower()) if str(position).lower() in (
             "top", "middle", "bottom") else SubtitlePosition.BOTTOM
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, include_secret: bool = False) -> Dict[str, Any]:
+        """قاموس الإعدادات؛ مفتاح SubDL مقنّع افتراضياً ولا يظهر إلا بـ include_secret=True (للحفظ الداخلي)."""
         d = asdict(self)
         d["color"] = self.color.value
         d["position"] = self.position.value
+        if not include_secret:
+            if d.get("subdl_api_key"):
+                d["subdl_api_key"] = mask_secret(d["subdl_api_key"])
+            extra = d.get("extra")
+            if isinstance(extra, dict):
+                for k in list(extra.keys()):
+                    lk = str(k).lower()
+                    if any(s in lk for s in ("api_key", "apikey", "password", "token", "secret")) and extra[k]:
+                        extra[k] = mask_secret(extra[k])
         return d
 
     def save(self, path: str) -> None:
-        os.makedirs(os.path.dirname(os.fspath(path)) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+        """حفظ JSON بصلاحيات 0600 (قد يحتوي مفتاح SubDL الحقيقي داخلياً)."""
+        path = os.fspath(path)
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(include_secret=True), fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: str) -> "SubtitleSettings":
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            data = json.load(fh)
+        raw = read_file_limited(os.fspath(path), 10 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8-sig"))
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -691,9 +836,14 @@ class SubDLClient:
     def __init__(self, api_key: Optional[str] = None, *, base_url: str = "https://api.subdl.com/api/v1",
                  download_base_url: str = "https://dl.subdl.com", timeout: float = 20.0, retries: int = 2,
                  user_agent: Optional[str] = None, language: str = "en", verify_tls: bool = True,
-                 search_path: str = "/subtitles", session: Any = None) -> None:
-        # api_key فارغ → SUBDL_DEFAULT_API_KEY؛ يمكن التجاوز؛ env `SUBDL_API_KEY`
-        self.api_key = api_key or os.environ.get("SUBDL_API_KEY") or SUBDL_DEFAULT_API_KEY
+                 search_path: str = "/subtitles", session: Any = None,
+                 api_key_file: Optional[Union[str, os.PathLike]] = None) -> None:
+        # الأولوية: وسيط صريح > env SUBDL_API_KEY > ملف TXT (الإعدادات عبر from_settings قبل الملف)
+        self.api_key = (
+            _clean_api_key(api_key)
+            or _clean_api_key(os.environ.get("SUBDL_API_KEY"))
+            or load_subdl_api_key(api_key_file)
+        )
         self.base_url = base_url.rstrip("/")
         self.download_base_url = download_base_url.rstrip("/")
         self.timeout = float(timeout)
@@ -706,9 +856,17 @@ class SubDLClient:
     # ------------------------------------------------------------------
     @classmethod
     def from_settings(cls, settings: "SubtitleSettings", **overrides: Any) -> "SubDLClient":
-        """إنشاء عميل SubDL من `SubtitleSettings` (+ overrides)."""
+        """إنشاء عميل من الإعدادات. أولوية المفتاح: override صريح > env > إعدادات > ملف TXT."""
+        explicit = overrides.pop("api_key", None)
+        api_key_file = overrides.pop("api_key_file", None)
+        resolved = (
+            _clean_api_key(explicit)
+            or _clean_api_key(os.environ.get("SUBDL_API_KEY"))
+            or _clean_api_key(getattr(settings, "subdl_api_key", None))
+            or load_subdl_api_key(api_key_file)
+        )
         kwargs = dict(
-            api_key=settings.subdl_api_key or os.environ.get("SUBDL_API_KEY") or SUBDL_DEFAULT_API_KEY,
+            api_key=resolved,
             base_url=settings.subdl_base_url or "https://api.subdl.com/api/v1",
             language=settings.subdl_language or settings.language or "en",
         )
@@ -716,26 +874,37 @@ class SubDLClient:
         return cls(**kwargs)
 
     # ------------------------------------------------------------------
-    def _http_kwargs(self) -> Dict[str, Any]:
-        return {"timeout": self.timeout, "retries": self.retries, "user_agent": self.user_agent,
-                "verify_tls": self.verify_tls, "provider": "subdl"}
+    def _http_kwargs(self, max_bytes: Optional[int] = None) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"timeout": self.timeout, "retries": self.retries,
+                                  "user_agent": self.user_agent,
+                                  "verify_tls": self.verify_tls, "provider": "subdl"}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = int(max_bytes)
+        return kwargs
 
     def _api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.api_key:
+            raise SubDLError(_MISSING_KEY_MESSAGE)
         query = {k: v for k, v in params.items() if v is not None and v != ""}
-        if self.api_key:
-            query.setdefault("api_key", self.api_key)
+        query.setdefault("api_key", self.api_key)
         from urllib.parse import urlencode
         url = self.base_url + self.search_path + "?" + urlencode(query)
         try:
-            resp = http_request(url, **self._http_kwargs())
+            url = validate_http_url(url)
+        except ValueError as exc:
+            raise SubDLError("SubDL: %s" % redact_text(exc)) from exc
+        try:
+            resp = http_request(url, **self._http_kwargs(max_bytes=MAX_SUBTITLE_DOWNLOAD_BYTES))
         except (ProviderError, NetworkError, ProviderTimeoutError) as exc:
-            raise SubDLError("SubDL request failed: %s" % exc) from exc
+            raise SubDLError("SubDL request failed: %s" % redact_text(exc)) from exc
+        if len(getattr(resp, "body", b"") or b"") > MAX_SUBTITLE_DOWNLOAD_BYTES:
+            raise SubDLError("SubDL: الاستجابة أكبر من الحد المسموح (%d بايت)" % MAX_SUBTITLE_DOWNLOAD_BYTES)
         try:
             data = resp.json()
         except ProviderError as exc:
             raise SubDLError("SubDL: استجابة غير صالحة") from exc
         if isinstance(data, dict) and data.get("status") is False:
-            raise SubDLError("SubDL: %s" % (data.get("error") or data.get("message") or "error"))
+            raise SubDLError("SubDL: %s" % redact_text(data.get("error") or data.get("message") or "error"))
         return data if isinstance(data, dict) else {"subtitles": data}
 
     # ------------------------------------------------------------------
@@ -775,52 +944,103 @@ class SubDLClient:
     def download_subtitle(self, result_or_url: Union[SubDLResult, str], *, output_dir: Optional[str] = None,
                           language: Optional[str] = None, convert_to_srt_format: bool = False,
                           **_: Any) -> List[DownloadedSubtitle]:
-        """تحميل ترجمة (مع فك ضغط `.zip`) إلى مجلد. يُعاد قائمة ملفات."""
+        """تحميل ترجمة (مع فك ضغط `.zip`) إلى مجلد، بحدود حجم/أعضاء صارمة.
+
+        http/https فقط؛ إجمالي التحميل <= 32MB؛ ZIP <= 100 عضو،
+        <= 10MB لكل ملف، <= 32MB مفكوكاً إجمالاً. الأسماء المكررة
+        تُعاد تسميتها (name_1.ext) ولا تُكتب فوق ملف موجود بصمت.
+        """
         url = self._download_url(result_or_url)
         if not url:
             raise SubDLError("SubDL: لا يوجد رابط تحميل")
-        if not (url.lower().startswith("http://") or url.lower().startswith("https://")):
+        url = str(url).strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", url):
             url = self.download_base_url + ("" if url.startswith("/") else "/") + url
         try:
-            resp = http_request(url, **self._http_kwargs())
+            url = validate_http_url(url)
+        except ValueError as exc:
+            raise SubDLError("SubDL: %s" % redact_text(exc)) from exc
+        try:
+            resp = http_request(url, **self._http_kwargs(max_bytes=MAX_SUBTITLE_DOWNLOAD_BYTES))
         except (ProviderError, NetworkError, ProviderTimeoutError) as exc:
-            raise SubDLError("SubDL download failed: %s" % exc) from exc
+            raise SubDLError("SubDL download failed: %s" % redact_text(exc)) from exc
 
+        payload = getattr(resp, "body", b"") or b""
+        if len(payload) > MAX_SUBTITLE_DOWNLOAD_BYTES:
+            raise SubDLError(
+                "SubDL: التحميل أكبر من الحد المسموح (%d بايت)" % MAX_SUBTITLE_DOWNLOAD_BYTES)
         out_dir = output_dir or tempfile.mkdtemp(prefix="subdl_")
         os.makedirs(out_dir, exist_ok=True)
         lang = language or (result_or_url.language if isinstance(result_or_url, SubDLResult) else None) or self.language
+        headers = getattr(resp, "headers", {}) or {}
+        ctype = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        is_zip = url.lower().split("?", 1)[0].endswith(".zip") or payload[:2] == b"PK" or "zip" in ctype
 
         raw_files: List[str] = []
-        written: List[str] = []
-        payload = resp.body
-        ctype = (resp.headers.get("Content-Type") or resp.headers.get("content-type") or "").lower()
-        is_zip = url.lower().endswith(".zip") or payload[:2] == b"PK" or "zip" in ctype
-
+        # (safe_name, data) — تُجمع وتُفحص كاملة قبل كتابة أي ملف
+        pending: List[Tuple[str, bytes]] = []
         if is_zip:
             try:
                 zf = zipfile.ZipFile(io.BytesIO(payload))
             except zipfile.BadZipFile as exc:
                 raise SubDLError("SubDL: ZIP غير صالح") from exc
-            for member in zf.namelist():
-                if member.endswith("/"):
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > MAX_SUBTITLE_ZIP_MEMBERS:
+                raise SubDLError(
+                    "SubDL: عدد ملفات ZIP (%d) يتجاوز الحد المسموح (%d)"
+                    % (len(infos), MAX_SUBTITLE_ZIP_MEMBERS))
+            total_unpacked = 0
+            for info in infos:
+                raw_files.append(info.filename)
+                if info.file_size > MAX_SUBTITLE_FILE_BYTES:
+                    raise SubDLError(
+                        "SubDL: ملف داخل ZIP أكبر من الحد المسموح (%d بايت)" % MAX_SUBTITLE_FILE_BYTES)
+                total_unpacked += max(0, info.file_size)
+                if total_unpacked > MAX_SUBTITLE_UNPACKED_BYTES:
+                    raise SubDLError(
+                        "SubDL: الحجم المفكوك الإجمالي يتجاوز الحد المسموح (%d بايت)"
+                        % MAX_SUBTITLE_UNPACKED_BYTES)
+            total_read = 0
+            for info in infos:
+                base = os.path.basename(info.filename)
+                if not base.lower().endswith(_SUB_EXT):
                     continue
-                raw_files.append(member)
-                base = os.path.basename(member)
-                if base.lower().endswith(_SUB_EXT):
-                    data = zf.read(member)
-                    safe = _safe_filename(base)
-                    dest = os.path.join(out_dir, safe)
-                    with open(dest, "wb") as fh:
-                        fh.write(data)
-                    written.append(dest)
+                chunks: List[bytes] = []
+                size = 0
+                try:
+                    with zf.open(info) as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            total_read += len(chunk)
+                            if size > MAX_SUBTITLE_FILE_BYTES:
+                                raise SubDLError(
+                                    "SubDL: ملف داخل ZIP أكبر من الحد المسموح (%d بايت)"
+                                    % MAX_SUBTITLE_FILE_BYTES)
+                            if total_read > MAX_SUBTITLE_UNPACKED_BYTES:
+                                raise SubDLError(
+                                    "SubDL: الحجم المفكوك الإجمالي يتجاوز الحد المسموح (%d بايت)"
+                                    % MAX_SUBTITLE_UNPACKED_BYTES)
+                            chunks.append(chunk)
+                except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                    raise SubDLError("SubDL: ZIP غير صالح") from exc
+                pending.append((_safe_filename(base), b"".join(chunks)))
         else:
-            # ملف ترجمة مباشر
             name = _safe_filename(os.path.basename(url.split("?", 1)[0]) or ("subtitle" + _guess_ext(ctype)))
             if not name.lower().endswith(_SUB_EXT):
-                name += ".srt"
-            dest = os.path.join(out_dir, name)
+                name += _guess_ext(ctype) if "." not in name else ".srt"
+            pending.append((name, payload))
+
+        written: List[str] = []
+        used = set()
+        for safe, data in pending:
+            dest = _unique_dest(out_dir, safe, used)
             with open(dest, "wb") as fh:
-                fh.write(payload)
+                fh.write(data)
             written.append(dest)
 
         results: List[DownloadedSubtitle] = []
@@ -833,7 +1053,8 @@ class SubDLClient:
                 data = None
             srt_path = None
             if convert_to_srt_format and fmt in (SubtitleFormat.ASS, SubtitleFormat.SSA, SubtitleFormat.VTT):
-                srt_path = os.path.splitext(path)[0] + ".srt"
+                wanted = os.path.splitext(os.path.basename(path))[0] + ".srt"
+                srt_path = _unique_dest(out_dir, wanted, used)
                 with open(srt_path, "w", encoding="utf-8") as fh:
                     fh.write(convert_to_srt(data or "", fmt))
             results.append(DownloadedSubtitle(path=path, format=fmt, data=data, language=lang,
@@ -897,6 +1118,18 @@ def _guess_ext(ctype: str) -> str:
     return ".srt"
 
 
+def _unique_dest(out_dir: str, safe_name: str, used: set) -> str:
+    """مسار غير مستخدم داخل out_dir: يعيد التسمية name_1.ext بدل الكتابة فوق موجود."""
+    stem, ext = os.path.splitext(safe_name)
+    candidate = safe_name
+    counter = 1
+    while candidate.lower() in used or os.path.exists(os.path.join(out_dir, candidate)):
+        candidate = "%s_%d%s" % (stem, counter, ext)
+        counter += 1
+    used.add(candidate.lower())
+    return os.path.join(out_dir, candidate)
+
+
 def _safe_filename(name: str) -> str:
     name = os.path.basename(name)
     name = re.sub(r"[^\w\.\-]+", "_", name, flags=re.UNICODE)
@@ -920,10 +1153,7 @@ class SubtitleSettingsStore:
                 self.settings = SubtitleSettings.load(self.path)
             except (ValueError, OSError, TypeError):
                 pass
-        # env override لمفتاح SubDL
-        env_key = os.environ.get("SUBDL_API_KEY")
-        if env_key:
-            self.settings.subdl_api_key = env_key
+        # لا نكتب مفتاح env داخل الإعدادات المحفوظة؛ الأولوية تُحسم عند الاستعمال
         return self.settings
 
     def save(self) -> None:
@@ -942,7 +1172,12 @@ class SubtitleSettingsStore:
         self.save()
 
     def effective_subdl_api_key(self) -> str:
-        return self.settings.subdl_api_key or os.environ.get("SUBDL_API_KEY") or SUBDL_DEFAULT_API_KEY
+        """env > إعدادات محفوظة > ملف TXT في مجلد بيانات الإضافة."""
+        return (
+            _clean_api_key(os.environ.get("SUBDL_API_KEY"))
+            or _clean_api_key(self.settings.subdl_api_key)
+            or load_subdl_api_key()
+        )
 
     def make_subdl(self, **kwargs: Any) -> SubDLClient:
         return SubDLClient.from_settings(self.settings, **kwargs)

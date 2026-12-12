@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,10 +18,12 @@ from MultiPortalPlayer.player.subtitles import (  # noqa: E402
     DownloadedSubtitle, EmbeddedSubtitle, SubDLClient, SubDLError, SubtitleColor,
     SubtitleFormat, SubtitlePosition, SubtitleSettings, SubtitleSource, SubtitleToolUnavailable,
     SubtitleTrack, apply_delay, apply_settings_to_srt, ass_to_srt, clean_ass_text, collect_tracks,
+    SUBDL_DEFAULT_API_KEY, load_subdl_api_key,
     convert_to_srt, detect_format, ffprobe_subtitle_streams, format_timestamp, list_subtitle_files,
     ms_to_srt, parse_timestamp, shift_srt,
 )
 from mock_server import MockHTTPServer  # noqa: E402
+from MultiPortalPlayer.player import subtitles as subs_mod  # noqa: E402
 
 ASS_SAMPLE = """[Script Info]
 Title: Test
@@ -328,6 +331,143 @@ class TestSubDL(unittest.TestCase):
             c = make_subdl(srv)
             fut = c.search_async(title="Film")
             self.assertGreaterEqual(len(fut.result(timeout=5)), 1)
+
+
+
+class TestSubDLKeyFile(unittest.TestCase):
+    def _isolated(self, data_dir):
+        env = mock.patch.dict(os.environ, {"MULTIPORTALPLAYER_DATA_DIR": data_dir}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SUBDL_API_KEY", None)
+        os.environ.pop("SUBDL_API_KEY_FILE", None)
+
+    def test_no_default_key_and_missing_search_error(self):
+        self.assertEqual(SUBDL_DEFAULT_API_KEY, "")
+        with tempfile.TemporaryDirectory() as d:
+            self._isolated(d)
+            client = SubDLClient(base_url="http://127.0.0.1:1")
+            self.assertEqual(client.api_key, "")
+            with self.assertRaises(SubDLError) as ctx:
+                client.search_subtitles(title="Film")
+            self.assertIn("subdl_key.txt", str(ctx.exception))
+
+    def test_key_file_formats(self):
+        cases = [
+            ("# تعليق\nBAREKEY123\n", "BAREKEY123"),
+            ("SUBDL_API_KEY=EQKEY123\n", "EQKEY123"),
+            ("api_key: COLONKEY123\n", "COLONKEY123"),
+            ('SUBDL_API_KEY="QUOTED KEY"\n', None),  # مسافة داخل الاقتباس: ليست مفتاحاً صالحاً
+            ("# c\nsubdl_api_key='SINGLEKEY' # comment\n", "SINGLEKEY"),
+            ('api_key="DOUBLEKEY"\n', "DOUBLEKEY"),
+            ("other=value\nAFTERKEY\n", "AFTERKEY"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            self._isolated(d)
+            for content, expected in cases:
+                path = os.path.join(d, "key.txt")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                self.assertEqual(load_subdl_api_key(path), expected or "", content)
+
+    def test_key_file_priorities(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._isolated(d)
+            explicit = os.path.join(d, "explicit.txt")
+            env_file = os.path.join(d, "env.txt")
+            with open(explicit, "w") as fh:
+                fh.write("EXPLICITFILE")
+            with open(env_file, "w") as fh:
+                fh.write("ENVFILE")
+            with open(os.path.join(d, "subdl.txt"), "w") as fh:
+                fh.write("DATADIR2")
+            with open(os.path.join(d, "api_key.txt"), "w") as fh:
+                fh.write("DATADIR3")
+            # مجلد البيانات: subdl.txt قبل api_key.txt عند غياب subdl_key.txt
+            self.assertEqual(load_subdl_api_key(), "DATADIR2")
+            with open(os.path.join(d, "subdl_key.txt"), "w") as fh:
+                fh.write("DATADIR1")
+            self.assertEqual(load_subdl_api_key(), "DATADIR1")
+            os.environ["SUBDL_API_KEY_FILE"] = env_file
+            self.assertEqual(load_subdl_api_key(), "ENVFILE")
+            self.assertEqual(load_subdl_api_key(explicit), "EXPLICITFILE")
+
+    def test_client_key_priority_chain(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._isolated(d)
+            with open(os.path.join(d, "subdl_key.txt"), "w") as fh:
+                fh.write("FILEKEY")
+            settings = SubtitleSettings(subdl_api_key="SETTINGSKEY")
+            self.assertEqual(SubDLClient.from_settings(settings).api_key, "SETTINGSKEY")
+            self.assertEqual(SubDLClient().api_key, "FILEKEY")
+            os.environ["SUBDL_API_KEY"] = "ENVKEY"
+            self.assertEqual(SubDLClient.from_settings(settings).api_key, "ENVKEY")
+            self.assertEqual(
+                SubDLClient.from_settings(settings, api_key="EXPLICITKEY").api_key,
+                "EXPLICITKEY")
+            self.assertEqual(SubDLClient(api_key="EXPLICITKEY").api_key, "EXPLICITKEY")
+
+
+class TestSubtitleSettingsSecret(unittest.TestCase):
+    def test_to_dict_masks_key_but_save_keeps_it_0600(self):
+        s = SubtitleSettings(language="ar", subdl_api_key="SECRETKEY123")
+        masked = s.to_dict()
+        self.assertEqual(masked["subdl_api_key"], "***")
+        self.assertNotIn("SECRETKEY123", json.dumps(masked))
+        self.assertEqual(s.to_dict(include_secret=True)["subdl_api_key"], "SECRETKEY123")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub.json")
+            s.save(path)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(SubtitleSettings.load(path).subdl_api_key, "SECRETKEY123")
+
+
+class TestSubDLDownloadLimits(unittest.TestCase):
+    def test_non_http_scheme_rejected(self):
+        client = SubDLClient(api_key="K", base_url="http://x")
+        for url in ("ftp://x.example/sub.srt", "file:///etc/passwd"):
+            with self.assertRaises(SubDLError):
+                client.download_subtitle(url, output_dir=tempfile.mkdtemp())
+
+    def _zip_server(self, members):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, data in members:
+                z.writestr(name, data)
+        payload = buf.getvalue()
+        return MockHTTPServer(lambda req, raw: (200, payload, {"Content-Type": "application/zip"}))
+
+    def test_zip_duplicate_names_renamed_not_overwritten(self):
+        members = [("a/movie.srt", SRT_SAMPLE), ("b/movie.srt", SRT_SAMPLE.replace("Hello", "Other"))]
+        with self._zip_server(members) as srv, tempfile.TemporaryDirectory() as d:
+            out = make_subdl(srv).download_subtitle(srv.base_url + "/dl/packed.zip", output_dir=d)
+            names = sorted(os.path.basename(o.path) for o in out)
+            self.assertEqual(names, ["movie.srt", "movie_1.srt"])
+            contents = sorted(o.data for o in out)
+            self.assertTrue(any("Hello" in c for c in contents))
+            self.assertTrue(any("Other" in c for c in contents))
+
+    def test_zip_member_limit(self):
+        members = [("a.srt", SRT_SAMPLE), ("b.srt", SRT_SAMPLE), ("c.srt", SRT_SAMPLE)]
+        with self._zip_server(members) as srv, tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(subs_mod, "MAX_SUBTITLE_ZIP_MEMBERS", 2):
+                with self.assertRaises(SubDLError):
+                    make_subdl(srv).download_subtitle(srv.base_url + "/dl/packed.zip", output_dir=d)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_zip_per_file_limit(self):
+        members = [("big.srt", "x" * 5000)]
+        with self._zip_server(members) as srv, tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(subs_mod, "MAX_SUBTITLE_FILE_BYTES", 1024):
+                with self.assertRaises(SubDLError):
+                    make_subdl(srv).download_subtitle(srv.base_url + "/dl/packed.zip", output_dir=d)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_download_total_limit(self):
+        with MockHTTPServer(subdl_responder) as srv, tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(subs_mod, "MAX_SUBTITLE_DOWNLOAD_BYTES", 16):
+                with self.assertRaises(SubDLError):
+                    make_subdl(srv).download_subtitle(srv.base_url + "/dl/sub.srt", output_dir=d)
 
 
 if __name__ == "__main__":
