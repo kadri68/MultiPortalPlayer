@@ -100,7 +100,7 @@ class PortalScreen(SafeScreen):
                 os.makedirs(sources_dir, exist_ok=True)
             except Exception as exc:  # noqa: BLE001
                 log_exception("PortalScreen sources_dir", exc)
-        self.sources_dir = sources_dir
+        self.source_list_dir = sources_dir
         if storage is None:
             try:
                 storage = Storage(data_dir or get_writable_data_dir())
@@ -115,12 +115,12 @@ class PortalScreen(SafeScreen):
         if sources is None:
             try:
                 loaded, _files = self.collect_sources()
-                self.sources = _merge_builtin_sources(loaded)
+                self.source_list = _merge_builtin_sources(loaded)
             except Exception as exc:  # noqa: BLE001
                 log_exception("PortalScreen load_sources", exc)
-                self.sources = _merge_builtin_sources([])
+                self.source_list = _merge_builtin_sources([])
         else:
-            self.sources = list(sources)
+            self.source_list = list(sources)
         self.set_title("MultiPortalPlayer")
         self.refresh()
 
@@ -150,8 +150,8 @@ class PortalScreen(SafeScreen):
                 log_exception("PortalScreen load source file %s" % os.path.basename(real), exc)
 
         named_bases = []
-        for base in (self.data_dir, self.sources_dir,
-                     os.path.dirname(self.sources_dir) if self.sources_dir else None):
+        for base in (self.data_dir, self.source_list_dir,
+                     os.path.dirname(self.source_list_dir) if self.source_list_dir else None):
             if base and base not in named_bases:
                 named_bases.append(base)
         for base in named_bases:
@@ -161,7 +161,7 @@ class PortalScreen(SafeScreen):
                     _load_file(path)
 
         scan_dirs = []
-        for directory in (self.sources_dir,
+        for directory in (self.source_list_dir,
                           os.path.join(self.data_dir, "sources") if self.data_dir else None):
             if directory and directory not in scan_dirs:
                 scan_dirs.append(directory)
@@ -184,22 +184,22 @@ class PortalScreen(SafeScreen):
     def load_sources(self) -> List[Source]:
         """إعادة تحميل المصادر من القرص (+ المصدر المدمج)."""
         loaded, _files = self.collect_sources()
-        self.sources = _merge_builtin_sources(loaded)
-        return list(self.sources)
+        self.source_list = _merge_builtin_sources(loaded)
+        return list(self.source_list)
 
     def set_sources(self, sources: List[Source]) -> None:
-        self.sources = _merge_builtin_sources(list(sources))
+        self.source_list = _merge_builtin_sources(list(sources))
         self.refresh()
 
     def import_sources(self) -> Dict[str, Any]:
         """YELLOW: إعادة الاستيراد من القرص + رسالة بالعدد (+ قالب عند الحاجة)."""
         loaded, file_count = self.collect_sources()
-        self.sources = _merge_builtin_sources(loaded)
+        self.source_list = _merge_builtin_sources(loaded)
         template_path = None
         if file_count == 0:
             template_path = self._create_example_template()
         message = "تم استيراد %d مصدراً من %d ملف (المجموع %d)" % (
-            len(loaded), file_count, len(self.sources))
+            len(loaded), file_count, len(self.source_list))
         if template_path:
             message += ("\nلا ملفات مصادر بعد؛ أُنشئ قالب %s\n"
                         "انسخه باسم accounts.txt وعدّله ثم اضغط YELLOW"
@@ -207,7 +207,7 @@ class PortalScreen(SafeScreen):
         self.show_message("استيراد المصادر", message)
         self.refresh()
         return {"imported": len(loaded), "files": file_count,
-                "total": len(self.sources), "template": template_path,
+                "total": len(self.source_list), "template": template_path,
                 "message": self.last_message}
 
     def _create_example_template(self) -> Optional[str]:
@@ -235,9 +235,9 @@ class PortalScreen(SafeScreen):
 
     def visible_sources(self) -> List[Source]:
         if not self.search_text:
-            return list(self.sources)
+            return list(self.source_list)
         needle = self.search_text.lower()
-        return [s for s in self.sources if needle in (s.name or "").lower()]
+        return [s for s in self.source_list if needle in (s.name or "").lower()]
 
     # ------------------------------------------------------------------
     # نموذج/عرض (بلا أسرار)
@@ -250,14 +250,14 @@ class PortalScreen(SafeScreen):
                 "title": "MultiPortalPlayer",
                 "sources": [_source_row(s, self._is_favorite(s)) for s in visible],
                 "source_count": len(visible),
-                "total_source_count": len(self.sources),
+                "total_source_count": len(self.source_list),
                 "search": self.search_text,
                 "favorites": [{"name": f.name, "kind": f.kind,
                                "source_name": f.source_name,
                                "url": safe_url_label(f.url)} for f in favorites],
                 "message": self.last_message,
                 "data_dir": self.data_dir,
-                "sources_dir": self.sources_dir,
+                "sources_dir": self.source_list_dir,
                 "actions": ["open", "favorites", "search", "import", "subtitles", "about"],
             }
         except Exception as exc:  # noqa: BLE001

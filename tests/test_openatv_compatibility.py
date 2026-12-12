@@ -34,7 +34,7 @@ class TestOpenATVRegistration(unittest.TestCase):
         self.assertGreater(os.path.getsize(root_icon), 0)
 
     def test_version_bumped(self):
-        self.assertEqual(plugin.__version__, "1.1.1")
+        self.assertEqual(plugin.__version__, "1.1.2")
 
 
 class TestSkinOpenATV(unittest.TestCase):

@@ -188,7 +188,7 @@ class TestMenuListWithoutInvalidate(unittest.TestCase):
 
         menu_list = MenuListNoInvalidate()
         screen = FakeScreen(list=menu_list)
-        screen.items = []  # type: ignore[attr-defined]
+        screen._list_rows = []  # type: ignore[attr-defined]
 
         old = base_screen.ENIGMA2_AVAILABLE
         base_screen.ENIGMA2_AVAILABLE = True
@@ -210,10 +210,10 @@ class TestPortalActionMapAndReliability(unittest.TestCase):
     def test_portal_screen_source_rows_are_populated_and_builtin_merged(self):
         scr = PortalScreen(session=None)
         self.assertGreaterEqual(scr.model["source_count"], 1)
-        self.assertGreaterEqual(len(scr.items), 1)
-        names = [str(row) for row in scr.items]
+        self.assertGreaterEqual(len(scr._list_rows), 1)
+        names = [str(row) for row in scr._list_rows]
         self.assertTrue(any("M3U" in row or "MultiPortalPlayer" in row or "قنوات" in row for row in names))
-        self.assertTrue(any(getattr(s, "id", "") == "builtin-arabic-m3u" for s in scr.sources))
+        self.assertTrue(any(getattr(s, "id", "") == "builtin-arabic-m3u" for s in scr.source_list))
 
     def test_all_required_key_handlers_exist_and_are_callable(self):
         scr = PortalScreen(session=None)
@@ -252,7 +252,7 @@ class TestPortalActionMapAndReliability(unittest.TestCase):
         except Exception as exc:  # noqa: BLE001
             self.fail("refresh must not raise: %s" % exc)
         scr.set_items = original_set_items  # type: ignore[method-assign]
-        scr.items = []
+        scr._list_rows = []
         try:
             original_set_items([{"name": "X", "type": "M3U"}])
         except Exception as exc:  # noqa: BLE001

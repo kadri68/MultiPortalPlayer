@@ -24,8 +24,9 @@ try:
     from ..player.resume import ResumeManager, key_for_media_item
     from ..player.stream_url import PlayerMode, from_media_item, resolve_player_url
     from ..redact import redact_text, redact_url, safe_url_label
-    from .base_screen import (SafeScreen, _set_component_text, note_playback_started,
-                              note_playback_stopped, stop_unmanaged_playback)
+    from .base_screen import (SafeScreen, _deliver_after, _set_component_text,
+                              note_playback_started, note_playback_stopped,
+                              stop_unmanaged_playback)
     from .crash_logger import append_log, log_exception
 except ImportError:  # pragma: no cover
     from models import Favorite, FavoriteKind  # type: ignore
@@ -33,8 +34,9 @@ except ImportError:  # pragma: no cover
     from player.resume import ResumeManager, key_for_media_item  # type: ignore
     from player.stream_url import PlayerMode, from_media_item, resolve_player_url  # type: ignore
     from redact import redact_text, redact_url, safe_url_label  # type: ignore
-    from ui.base_screen import (SafeScreen, _set_component_text, note_playback_started,  # type: ignore
-                                note_playback_stopped, stop_unmanaged_playback)
+    from ui.base_screen import (SafeScreen, _deliver_after, _set_component_text,  # type: ignore
+                                note_playback_started, note_playback_stopped,
+                                stop_unmanaged_playback)
     from ui.crash_logger import append_log, log_exception  # type: ignore
 
 SKIN_NAME = "media_fhd.xml"
@@ -85,7 +87,7 @@ class MediaScreen(SafeScreen):
                  m3u_loader: Optional[Callable[[Any], List[MediaItem]]] = None,
                  data_dir: Optional[str] = None, **kwargs: Any) -> None:
         super().__init__(session, title=title, **kwargs)
-        self.source = source
+        self.media_source = source
         self.provider = provider
         self.provider_factory = provider_factory
         self.storage = storage
@@ -147,12 +149,12 @@ class MediaScreen(SafeScreen):
     # ------------------------------------------------------------------
     def _is_m3u(self) -> bool:
         return self.provider is None and self.provider_factory is None \
-            and _source_type_name(self.source) == "m3u"
+            and _source_type_name(self.media_source) == "m3u"
 
     def _needs_remote_load(self) -> bool:
         if self.provider is not None or self.provider_factory is not None:
             return True
-        if self.source is None:
+        if self.media_source is None:
             return False
         # مصدر بلا عناصر جاهزة: M3U يُجلب محلياً/شبكياً، وغيره عبر مزوّد
         return not self.all_items
@@ -161,7 +163,7 @@ class MediaScreen(SafeScreen):
         """إنشاء المزوّد + مصادقة صارمة (يُستدعى في خيط الخلفية فقط)."""
         if self.provider is None:
             factory = self.provider_factory or _default_provider_factory
-            self.provider = _call_factory(factory, self.source)
+            self.provider = _call_factory(factory, self.media_source)
         if self.provider is None:
             raise ValueError("لا مزوّد لهذا المصدر")
         if not self._authenticated:
@@ -238,19 +240,19 @@ class MediaScreen(SafeScreen):
 
     def _load_m3u_items(self) -> List[MediaItem]:
         if self.m3u_loader is not None:
-            items = list(self.m3u_loader(self.source) or [])
+            items = list(self.m3u_loader(self.media_source) or [])
         else:
-            items = _m3u_items_for_source(self.source)
+            items = _m3u_items_for_source(self.media_source)
         for item in items:
             self._stamp_item(item)
         return items
 
     def _stamp_item(self, item: Any) -> None:
-        if self.source is not None:
+        if self.media_source is not None:
             if not getattr(item, "source_id", None):
-                item.source_id = getattr(self.source, "id", None)
+                item.source_id = getattr(self.media_source, "id", None)
             if not getattr(item, "source_name", None):
-                item.source_name = getattr(self.source, "name", None)
+                item.source_name = getattr(self.media_source, "name", None)
 
     def _invalidate_items_cache(self) -> None:
         self._items_version += 1
@@ -299,7 +301,7 @@ class MediaScreen(SafeScreen):
     def categories_for(self, tab: Optional[str] = None) -> List[Any]:
         tab = tab or self.active_tab
         if not self._is_m3u() and (self.provider is not None or self.provider_factory is not None
-                                   or self.source is not None):
+                                   or self.media_source is not None):
             return list(self._tab_categories.get(tab, []))
         # M3U/ثابت: مجموعات محلية من العناصر نفسها (مخزّنة؛ قائمة كبيرة)
         cache_key = (tab, self._items_version)
@@ -428,10 +430,10 @@ class MediaScreen(SafeScreen):
                           "name": getattr(category, "name", "")} if category else None),
             "categories": [{"id": str(getattr(c, "id", "")), "name": getattr(c, "name", "")}
                            for c in self.categories_for()],
-            "source": ({"name": getattr(self.source, "name", ""),
-                        "type": _source_type_name(self.source),
-                        "url": safe_url_label(getattr(self.source, "url", ""))}
-                       if self.source is not None else None),
+            "source": ({"name": getattr(self.media_source, "name", ""),
+                        "type": _source_type_name(self.media_source),
+                        "url": safe_url_label(getattr(self.media_source, "url", ""))}
+                       if self.media_source is not None else None),
             "provider": getattr(self.provider, "provider_type", None)
                         or getattr(self.provider, "provider", None),
         }
@@ -503,12 +505,12 @@ class MediaScreen(SafeScreen):
         kind = {MediaKind.LIVE: FavoriteKind.CHANNEL, MediaKind.RADIO: FavoriteKind.CHANNEL,
                 MediaKind.MOVIE: FavoriteKind.MOVIE, MediaKind.SERIES: FavoriteKind.SERIES,
                 MediaKind.EPISODE: FavoriteKind.EPISODE}.get(item.kind, FavoriteKind.CHANNEL)
-        source_id = item.source_id or getattr(self.source, "id", None)
+        source_id = item.source_id or getattr(self.media_source, "id", None)
         external_id = item.stream_id or item.id or None
         return Favorite(
             id="", key=Favorite.make_key(kind, source_id, external_id, None, item.name),
             kind=kind, name=item.name, source_id=source_id,
-            source_name=item.source_name or getattr(self.source, "name", None),
+            source_name=item.source_name or getattr(self.media_source, "name", None),
             external_id=external_id,
             url=safe_url_label(item.stream_url) or None,  # لا رابط بأسرار في التخزين
             logo=item.logo, group=item.group or item.category_name)
@@ -678,7 +680,7 @@ class MediaScreen(SafeScreen):
     def _resolve_stream_url(self, item: MediaItem) -> Optional[str]:
         """Stalker: resolve_stream_url/create_link؛ غيره: stream_url الجاهز."""
         provider = self.provider
-        if provider is None and (self.provider_factory is not None or self.source is not None) \
+        if provider is None and (self.provider_factory is not None or self.media_source is not None) \
                 and not self._is_m3u():
             provider = self._ensure_provider()
         if provider is not None:
@@ -787,17 +789,9 @@ class MediaScreen(SafeScreen):
         return True
 
     def _stop_seek_timer(self) -> None:
-        timer = getattr(self, "_seek_timer", None)
+        # إبطال أي seek مجدول (مؤقّت أو قائمة UI) بجيل جديد
+        self._seek_generation = getattr(self, "_seek_generation", 0) + 1
         self._seek_timer = None
-        if timer is not None:
-            if timer in self._ui_timers:
-                self._ui_timers.remove(timer)
-            stop = getattr(timer, "stop", None)
-            if callable(stop):
-                try:
-                    stop()
-                except Exception as exc:  # noqa: BLE001
-                    log_exception("MediaScreen seek timer stop", exc)
 
     def _on_movieplayer_closed(self, *args: Any) -> None:
         """إغلاق MoviePlayer: حفظ الاستئناف، استعادة السابقة، رجوع للقائمة."""
@@ -900,28 +894,22 @@ class MediaScreen(SafeScreen):
         return False
 
     def _schedule_seek(self, position_seconds: float) -> None:
-        """إعادة محاولة seek بعد بدء التشغيل عبر eTimer مسجّل يُوقف عند الإغلاق."""
-        try:
-            from enigma import eTimer  # type: ignore
-            timer = eTimer()
+        """إعادة محاولة seek بعد بدء التشغيل عبر مسار تسليم خيط الواجهة.
 
-            def _fire() -> None:
-                if timer in self._ui_timers:
-                    self._ui_timers.remove(timer)
-                if self._seek_timer is timer:
-                    self._seek_timer = None
-                if not self.is_closed and (self._player_active or self._fallback_playing):
-                    self._apply_seek(position_seconds)
+        يستخدم `_deliver_after` (API مؤقّت حقيقية + قائمة انتظار عند
+        الفشل) فلا يُلمس المشغّل من خيط عامل أبداً.
+        """
+        self._seek_generation = getattr(self, "_seek_generation", 0) + 1
+        generation = self._seek_generation
 
-            timer.timeout.connect(_fire)
-            self._seek_timer = timer
-            self._ui_timers.append(timer)
-            try:
-                timer.start(1500, True)
-            except TypeError:
-                timer.start(1500)
-        except Exception as exc:  # noqa: BLE001
-            log_exception("MediaScreen schedule seek", exc)
+        def _fire() -> None:
+            if generation != getattr(self, "_seek_generation", 0):
+                return
+            if not self.is_closed and (self._player_active or self._fallback_playing):
+                self._apply_seek(position_seconds)
+
+        if not _deliver_after(self, 1500, _fire):
+            _fire()  # خارج Enigma2 فقط (اختبارات)
 
     def playback_for(self, item: MediaItem, *, restart: bool = False, provider: Any = None,
                      resolved_url: Optional[str] = None):
@@ -1042,7 +1030,7 @@ class MediaScreen(SafeScreen):
                 if current.season is not None or current.episode is not None:
                     lines.append("الموسم: %s  الحلقة: %s" % (current.season, current.episode))
                 label = safe_url_label(current.stream_url) or safe_url_label(
-                    getattr(self.source, "url", ""))
+                    getattr(self.media_source, "url", ""))
                 if label:
                     lines.append("الخادم: %s" % label)
                 if current.description:
