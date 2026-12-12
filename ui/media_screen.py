@@ -116,6 +116,8 @@ class MediaScreen(SafeScreen):
         self._fallback_playing = False
         self._previous_service_ref: Any = None
         self._playing_item: Optional[MediaItem] = None
+        self._playlist_snapshot: List[MediaItem] = []
+        self._playlist_index = 0
         self._seek_timer: Any = None
         # Cache القائمة الكبيرة: لا إعادة فرز/بناء صفوف عند كل refresh
         self._items_version = 0
@@ -643,6 +645,15 @@ class MediaScreen(SafeScreen):
             return self.last_playback
         self._playback_pending = True
         self._playing_item = item
+        # قائمة التشغيل كما هي ظاهرة الآن، وفهرس العنصر فيها، حتى
+        # يتنقّل المشغّل (up/down/CH) داخلها لا في قنوات الجهاز.
+        self._playlist_snapshot = list(self.visible_items())
+        try:
+            self._playlist_index = self._playlist_snapshot.index(item)
+        except ValueError:
+            self._playlist_index = 0
+            if item not in self._playlist_snapshot:
+                self._playlist_snapshot = [item]
         self._load_seq += 1
         seq = self._load_seq
         self.loading = True
@@ -742,14 +753,46 @@ class MediaScreen(SafeScreen):
         previous = self._capture_previous_service(nav)
         self._previous_service_ref = previous
 
-        # 1) MoviePlayer القياسي عبر openWithCallback
+        # 1) مشغّلنا الخاص (MoviePlayer + تنقّل up/down/CH داخل القائمة)
+        open_with_callback = getattr(session, "openWithCallback", None)
+        player_cls = None
+        try:
+            try:
+                from .player_screen import ChannelPlayerScreen, MOVIEPLAYER_AVAILABLE
+            except ImportError:  # pragma: no cover
+                from ui.player_screen import ChannelPlayerScreen, MOVIEPLAYER_AVAILABLE  # type: ignore
+            if MOVIEPLAYER_AVAILABLE:
+                player_cls = ChannelPlayerScreen
+        except Exception as exc:  # noqa: BLE001 - جرّب MoviePlayer القياسي
+            log_exception("MediaScreen ChannelPlayer import", exc)
+        if player_cls is not None and callable(open_with_callback):
+            try:
+                self._player_active = True
+                note_playback_started(session, previous, ref, managed_by_movieplayer=True)
+                open_with_callback(
+                    self._on_movieplayer_closed, player_cls, ref,
+                    playlist_items=list(self._playlist_snapshot),
+                    playlist_index=self._playlist_index,
+                    zap_resolver=self._zap_resolve_async,
+                    on_index_changed=self._on_player_index_changed,
+                    on_save_resume=self._save_resume_position)
+                playback.extra["player"] = "channelplayer"
+                append_log("playback.start", "ChannelPlayer %s" % playback.name)
+                if position > 0:
+                    self._schedule_seek(position)
+                return True
+            except Exception as exc:  # noqa: BLE001 - جرّب MoviePlayer القياسي
+                self._player_active = False
+                note_playback_stopped()
+                log_exception("MediaScreen ChannelPlayer open", exc)
+
+        # 2) MoviePlayer القياسي عبر openWithCallback
         movie_player = None
         try:
             from Screens.InfoBar import MoviePlayer  # type: ignore
             movie_player = MoviePlayer
         except Exception as exc:  # noqa: BLE001 - غيابه يعني سقوطاً آمناً لا خطأ
             log_exception("MediaScreen MoviePlayer import", exc)
-        open_with_callback = getattr(session, "openWithCallback", None)
         if movie_player is not None and callable(open_with_callback):
             try:
                 self._player_active = True
@@ -765,7 +808,7 @@ class MediaScreen(SafeScreen):
                 note_playback_stopped()
                 log_exception("MediaScreen MoviePlayer open", exc)
 
-        # 2) سقوط آمن: playService + إخفاء شاشة القائمة؛ EXIT يوقف ويستعيد
+        # 3) سقوط آمن: playService + إخفاء شاشة القائمة؛ EXIT يوقف ويستعيد
         try:
             nav.playService(ref)
         except Exception as exc:  # noqa: BLE001
@@ -787,6 +830,58 @@ class MediaScreen(SafeScreen):
         if position > 0 and not applied:
             self._schedule_seek(position)
         return True
+
+    def _zap_resolve_async(self, item: MediaItem,
+                           on_done: Callable[[Any, Optional[BaseException]], None]) -> None:
+        """حلّ رابط عنصر zap في الخلفية؛ التسليم لخيط الواجهة دائماً."""
+        def work() -> Any:
+            url = self._resolve_stream_url(item)
+            if not url:
+                raise ValueError("لا رابط بث لهذا العنصر")
+            return self.playback_for(item, resolved_url=url)
+
+        def done(result: Any, exc: Optional[BaseException]) -> None:
+            if exc is None and result is not None:
+                self.last_playback = result
+            on_done(result, exc)
+
+        self.run_background(work, done, executor=self.executor)
+
+    def _on_player_index_changed(self, index: int, item: MediaItem,
+                                 playback: Any = None) -> None:
+        """مزامنة المشغّل مع القائمة: العنصر الحالي وتحديد القائمة."""
+        self._playlist_index = int(index)
+        self._playing_item = item
+        if playback is not None:
+            self.last_playback = playback
+            position = float(playback.extra.get("start_position_seconds") or 0.0)
+            if position > 0:
+                self._schedule_seek(position)
+        self._sync_list_selection(int(index))
+
+    def _sync_list_selection(self, index: int) -> None:
+        """نقل تحديد MenuList فعلياً حتى يرجع المستخدم لنفس القناة."""
+        if not getattr(self, "_enigma", False):
+            return
+        try:
+            lst = self["list"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
+            return
+        for name in ("moveToIndex", "setCurrentIndex", "moveSelectionTo"):
+            fn = getattr(lst, name, None)
+            if callable(fn):
+                try:
+                    fn(int(index))
+                    return
+                except Exception as exc:  # noqa: BLE001 - جرّب التالي
+                    log_exception("MediaScreen sync selection %s" % name, exc)
+        instance = getattr(lst, "instance", None)
+        fn = getattr(instance, "moveSelectionTo", None) if instance is not None else None
+        if callable(fn):
+            try:
+                fn(int(index))
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen sync selection instance", exc)
 
     def _stop_seek_timer(self) -> None:
         # إبطال أي seek مجدول (مؤقّت أو قائمة UI) بجيل جديد
@@ -813,6 +908,7 @@ class MediaScreen(SafeScreen):
                 log_exception("MediaScreen restore previous service", exc)
         if not self.is_closed:
             self.status = ""
+            self._sync_list_selection(self._playlist_index)
             self.refresh()
 
     def _stop_fallback_playback(self) -> bool:

@@ -306,17 +306,85 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                           session=getattr(self, "session", None))
         return None
 
-    def close(self, *retval: Any) -> Any:
-        """إغلاق نظيف مرة واحدة: إيقاف المؤقّتات وإبطال callbacks المعلقة.
+    def execBegin(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        """الشاشة أصبحت في المقدمة: أعد تفعيل الأزرار والمؤقّت.
 
-        هذا هو خط الدفاع ضد تجميد الخروج: أي eTimer/callback خلفية يصل
-        بعد الإغلاق يجد `_closed` فيُهمل، وActionMap يُعطَّل فلا يحجب
-        أزرار النظام، و`Screen.close` يُستدعى مرة واحدة فقط. إن فشل
-        الإغلاق تُصفَّر الأعلام حتى يمكن إعادة المحاولة بدل التعليق.
+        بعد رجوع شاشة ابن (مشغّل/قائمة) قد تكون الخريطة معطّلة من
+        execEnd أو من محاولة إغلاق سابقة؛ بلا إعادة تفعيل تبقى الشاشة
+        بلا أزرار ولا يمكن الخروج النهائي منها.
         """
-        if getattr(self, "_closed", False) or getattr(self, "_closing", False):
+        result = None
+        super_exec = getattr(super(), "execBegin", None) if ENIGMA2_AVAILABLE else None
+        if callable(super_exec):
+            result = super_exec(*args)
+        if not getattr(self, "_closed", False):
+            # إغلاق مؤجل لم يكتمل؟ الشاشة عادت للمقدمة حية، فأعد فتحها
+            self._closing = False
+            self._enable_action_map()
+            self._start_poll_timer()
+            self.drain_ui_queue()
+        return result
+
+    def execEnd(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        """الشاشة غادرت المقدمة؛ Enigma2 يعطّل خرائطها بنفسه.
+
+        لا نعطّل الخريطة ولا نوقف مؤقّت polling يدوياً هنا: التسليم
+        المعلّق (حلّ رابط zap مثلاً) يجب أن يصل، وexecBegin يعيد
+        التفعيل عند الرجوع.
+        """
+        super_exec = getattr(super(), "execEnd", None) if ENIGMA2_AVAILABLE else None
+        if callable(super_exec):
+            return super_exec(*args)
+        return None
+
+    def _enable_action_map(self) -> None:
+        try:
+            actions = self["actions"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا ActionMap خارج Enigma2
+            return
+        set_enabled = getattr(actions, "setEnabled", None)
+        if callable(set_enabled):
+            try:
+                set_enabled(True)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("SafeScreen ActionMap enable", exc)
+
+    def close(self, *retval: Any) -> Any:
+        """طلب إغلاق: super().close() أولاً، والتنظيف في doClose.
+
+        على OpenATV قد يؤجّل AnimationSetup تنفيذ doClose؛ تعطيل
+        ActionMap وإيقاف المؤقّت قبل قبول الإغلاق يترك شاشة ظاهرة
+        بلا أزرار (علامة X حمراء) ولا خروج نهائي. لذا لا تعطيل هنا:
+        نعلّم _closing ونطلب الإغلاق، والتنظيف الفعلي في doClose.
+        إن فشل الطلب تُعاد الأعلام والتفعيل حتى يمكن إعادة المحاولة.
+        """
+        if getattr(self, "_closed", False):
+            return None
+        if getattr(self, "_closing", False):
+            # إغلاق مؤجل لم يكتمل بعد؛ لا طلب ثانٍ يربك الجلسة
+            append_log("screen.close", "already closing %s" % self.__class__.__name__)
             return None
         self._closing = True
+        try:
+            if ENIGMA2_AVAILABLE:
+                result = super().close(*retval)  # type: ignore[misc]
+            else:
+                result = self.doClose(*retval)
+        except Exception:
+            self._closing = False
+            self._closed = False
+            self._enable_action_map()
+            self._start_poll_timer()
+            raise
+        append_log("screen.close", self.__class__.__name__)
+        return result
+
+    def doClose(self, *retval: Any) -> Any:  # noqa: N802 - واجهة Enigma2
+        """التنظيف الفعلي عند قبول الإغلاق، مرة واحدة، قبل حذف GUI."""
+        if getattr(self, "_closed", False):
+            return None
+        self._closed = True
+        self._closing = False
         self._background_generation = getattr(self, "_background_generation", 0) + 1
         with self._ui_queue_lock:
             self._ui_queue = []
@@ -329,20 +397,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 hook()
         except Exception as exc:  # noqa: BLE001 - خطاف الإغلاق لا يمنع الإغلاق
             log_exception("SafeScreen._on_close:%s" % self.__class__.__name__, exc)
-        try:
-            if ENIGMA2_AVAILABLE:
-                result = super().close(*retval)  # type: ignore[misc]
-            else:
-                result = None
-        except Exception:
-            self._closing = False
-            self._closed = False
-            self._start_poll_timer()  # الشاشة ما زالت حية؛ استعد التفريغ
-            raise
-        self._closed = True
-        self._closing = False
-        append_log("screen.close", self.__class__.__name__)
-        return result
+        super_do_close = getattr(super(), "doClose", None) if ENIGMA2_AVAILABLE else None
+        if callable(super_do_close):
+            return super_do_close(*retval)
+        return None
 
     def _stop_ui_timers(self) -> None:
         timers = list(getattr(self, "_ui_timers", []) or [])
@@ -377,8 +435,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             return None
         try:
             result = self.close()
-            # close مُستبدَل في اختبارات/صور قديمة قد لا يضع العلم؛ النجاح يعني مغلقة
-            self._closed = True
+            if not self._closed and not self._closing:
+                # close مستبدَل/قديم لم يعلّم الحالة؛ امنع طلباً مكرراً
+                self._closing = True
             return result
         except Exception as exc:  # noqa: BLE001
             self._closing = False

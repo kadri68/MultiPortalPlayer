@@ -24,7 +24,7 @@ try:
     from ..player.resume import ResumeManager
     from ..redact import mask_secret, redact_text, safe_url_label
     from .base_screen import SafeScreen, _set_component_text, stop_unmanaged_playback
-    from .crash_logger import log_exception
+    from .crash_logger import append_log, log_exception
 except ImportError:  # pragma: no cover
     from models import Favorite, FavoriteKind, Source  # type: ignore
     from config_loader import load_sources  # type: ignore
@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
     from player.resume import ResumeManager  # type: ignore
     from redact import mask_secret, redact_text, safe_url_label  # type: ignore
     from ui.base_screen import SafeScreen, _set_component_text, stop_unmanaged_playback  # type: ignore
-    from ui.crash_logger import log_exception  # type: ignore
+    from ui.crash_logger import append_log, log_exception  # type: ignore
 
 SKIN_NAME = "portal_fhd.xml"
 
@@ -340,6 +340,11 @@ class PortalScreen(SafeScreen):
             return None
 
     # --- ActionMap handlers ------------------------------------------
+    def key_cancel(self) -> Any:
+        """EXIT من البوابات = خروج نهائي من الإضافة."""
+        append_log("portal.exit", "final exit requested")
+        return super().key_cancel()
+
     def key_ok(self) -> Any:
         """OK: فتح MediaScreen فوراً (حالة تحميل) لأي نوع مصدر."""
         try:

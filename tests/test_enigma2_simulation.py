@@ -69,9 +69,26 @@ class Screen(dict):
         self.onExecBegin = []; self.onExecEnd = []
         self.skinName = None; self.skin = None; self.skin_path = None
         self.destroyed_components = []
+    defer_close = False
     def close(self, *retval):
-        # مسار AnimationSetup.screenDoClose -> Screen.doClose
+        # مسار AnimationSetup.screenDoClose -> Screen.doClose؛ قد يؤجَّل
+        if type(self).defer_close and self.session is not None:
+            self.session._pending_close.append((self, retval)); return
         self.doClose(*retval)
+        if self.session is not None:
+            self.session._dialog_closed(self)
+    def execBegin(self):
+        for val in list(self.values()):
+            fn = getattr(val, "execBegin", None)
+            if callable(fn): fn()
+            elif isinstance(val, ActionMap): val.setEnabled(True)
+        for fn in list(self.onExecBegin): fn()
+    def execEnd(self):
+        for val in list(self.values()):
+            fn = getattr(val, "execEnd", None)
+            if callable(fn): fn()
+            elif isinstance(val, ActionMap): val.setEnabled(False)
+        for fn in list(self.onExecEnd): fn()
     def doClose(self, *retval):
         self.closed_count += 1
         for fn in list(self.onClose): fn()
@@ -95,6 +112,8 @@ class ActionMap:
         self.contexts = list(contexts); self.actions = dict(actions)
         self.prio = prio; self.enabled = True; self.destroyed = False
     def setEnabled(self, value): self.enabled = bool(value)
+    def execBegin(self): self.enabled = True
+    def execEnd(self): self.enabled = False
     def destroy(self): self.destroyed = True
 
 class MenuList:
@@ -102,6 +121,7 @@ class MenuList:
         self.list = list(items or []); self.index = 0; self.set_calls = 0
     def setList(self, items): self.list = list(items); self.set_calls += 1
     def getCurrentIndex(self): return self.index
+    def moveToIndex(self, index): self.index = max(0, min(index, max(0, len(self.list)-1)))
     def up(self): self.index = max(0, self.index - 1)
     def down(self): self.index = min(max(0, len(self.list) - 1), self.index + 1)
     def pageUp(self): self.index = max(0, self.index - 10)
@@ -128,14 +148,33 @@ class VirtualKeyBoard(Screen):
         Screen.__init__(self, session); self.title = title; self.text = text
 
 class MoviePlayer(Screen):
+    # InfoBar الحقيقي: خرائط افتراضية prio=0 تربط طرقاً عبر
+    # getattr(self,...)؛ up/down يفتحان قائمة قنوات الجهاز.
     instances = []
     def __init__(self, session=None, serviceref=None, *a, **k):
         Screen.__init__(self, session); self.serviceref = serviceref
+        self["ChannelSelectActions"] = ActionMap(
+            ["InfobarChannelSelection"],
+            {"switchChannelUp": self.switchChannelUp,
+             "switchChannelDown": self.switchChannelDown,
+             "switchChannelList": self.switchChannelList}, prio=0)
+        self["DirectionActions"] = ActionMap(
+            ["DirectionActions"],
+            {"up": self.switchChannelList, "down": self.switchChannelList,
+             "left": lambda: setattr(self, "seeked", "left"),
+             "right": lambda: setattr(self, "seeked", "right")}, prio=0)
+        self["OkCancelActions"] = ActionMap(
+            ["OkCancelActions"],
+            {"ok": self.switchChannelList, "cancel": self.leavePlayer}, prio=0)
         MoviePlayer.instances.append(self)
         if session is not None and getattr(session, "nav", None) is not None:
             session.nav.playService(serviceref)
+    def switchChannelUp(self): self.session.service_list_opened += 1
+    def switchChannelDown(self): self.session.service_list_opened += 1
+    def switchChannelList(self): self.session.service_list_opened += 1
+    def leavePlayer(self): self.close()
     def close(self, *retval):
-        Screen.doClose(self, *retval)
+        Screen.close(self, *retval)
         if self.session is not None:
             self.session._movieplayer_closed(self)
 
@@ -180,12 +219,25 @@ class Nav:
 class Session:
     def __init__(self, with_nav=True):
         self.nav = Nav() if with_nav else None
-        self.opened = []; self.callbacks = {}
+        self.opened = []; self.callbacks = {}; self.dialog_stack = []
+        self._pending_close = []; self.service_list_opened = 0
+    def _push(self, inst):
+        if self.dialog_stack: self.dialog_stack[-1].execEnd()
+        self.dialog_stack.append(inst); inst.execBegin(); return inst
+    def _dialog_closed(self, inst):
+        if inst in self.dialog_stack:
+            self.dialog_stack.remove(inst)
+            if self.dialog_stack: self.dialog_stack[-1].execBegin()
+    def process_delay(self):
+        pending, self._pending_close = self._pending_close, []
+        for inst, retval in pending:
+            inst.doClose(*retval); self._dialog_closed(inst)
     def open(self, cls, *args, **kwargs):
-        inst = cls(self, *args, **kwargs); self.opened.append(inst); return inst
+        inst = cls(self, *args, **kwargs); self.opened.append(inst)
+        return self._push(inst)
     def openWithCallback(self, callback, cls, *args, **kwargs):
         inst = cls(self, *args, **kwargs); self.opened.append(inst)
-        self.callbacks[id(inst)] = callback; return inst
+        self.callbacks[id(inst)] = callback; return self._push(inst)
     def _movieplayer_closed(self, player):
         cb = self.callbacks.pop(id(player), None)
         if cb: cb()
@@ -251,6 +303,26 @@ def press(screen, key):
     check("OkCancelActions" in actions.contexts, "cancel context missing")
     result = actions.actions[key]()
     fire_timers()  # eTimer الحقيقي يسلّم callbacks لخيط الواجهة فوراً تقريباً
+    return result
+
+_PLAYER_KEYS = {
+    "up": ["up", "switchChannelList"], "down": ["down", "switchChannelList"],
+    "channelup": ["switchChannelUp", "zapUp"], "channeldown": ["switchChannelDown", "zapDown"],
+    "ok": ["ok"], "info": ["info"], "cancel": ["cancel"],
+    "left": ["left"], "right": ["right"],
+}
+def press_player(player, key):
+    # محاكاة eActionMap: الخريطة المفعّلة ذات الأولوية الأقل تفوز
+    candidates = []
+    for name, val in list(player.items()):
+        if isinstance(val, ActionMap) and val.enabled:
+            for action in _PLAYER_KEYS[key]:
+                if action in val.actions:
+                    candidates.append((val.prio, val.actions[action])); break
+    check(candidates, "no actionmap handles player key %s" % key)
+    candidates.sort(key=lambda c: c[0])
+    result = candidates[0][1]()
+    fire_timers()
     return result
 
 # ---------------- السيناريوهات ----------------
@@ -541,6 +613,108 @@ def sc_ui_thread_delivery():
     check(media.closed_count == 1, "closed after delivery test")
 
 
+def _three_channels():
+    return [MediaItem(id=str(i), name="Channel %d" % i, kind=MediaKind.LIVE,
+                      group="News", stream_url="http://h/%d.ts" % i) for i in (1, 2, 3)]
+
+def sc_player_zap_and_exit_chain():
+    session = Session(); storage = Storage(DATA)
+    portal = session.open(PortalScreen, data_dir=DATA, storage=storage,
+                          sources=[Source(name="M", type=SourceType.M3U, url="http://h/l.m3u", id="m")],
+                          executor=SYNC)
+    media = session.open(MediaScreen, items=_three_channels(), storage=storage, executor=SYNC)
+    check(not portal["actions"].enabled, "portal map disabled under media")
+    media["list"].index = 0
+    press(media, "ok")
+    check(len(MoviePlayer.instances) == 1, "channel player opened")
+    player = MoviePlayer.instances[0]
+    check(type(player).__name__ == "ChannelPlayerScreen", "custom player %s" % type(player))
+    check("mppPlayerActions" in player and player["mppPlayerActions"].prio < 0, "player map priority")
+    check(str(session.nav.current).endswith("http%3a//h/1.ts:Channel 1"), "playing ch1 %s" % session.nav.current)
+    # up = التالية لا قائمة جهاز؛ CH+ أيضاً؛ التفاف عند الطرف
+    press_player(player, "up")
+    check(player.playlist_index == 1 and str(session.nav.current).endswith("/2.ts:Channel 2"), "zap up to ch2")
+    check(session.service_list_opened == 0, "no device service list on up")
+    check(media["list"].index == 1, "list selection synced")
+    press_player(player, "channelup")
+    check(player.playlist_index == 2, "CH+ to ch3")
+    press_player(player, "up")
+    check(player.playlist_index == 0, "wrap to ch1")
+    press_player(player, "down")
+    check(player.playlist_index == 2, "down wraps to ch3")
+    press_player(player, "channeldown")
+    check(player.playlist_index == 1, "CH- to ch2")
+    check(session.service_list_opened == 0, "no device list during zap")
+    # OK/INFO شريط معلومات فقط؛ left/right seek افتراضي
+    press_player(player, "ok"); press_player(player, "info")
+    check(player._infobar_shown >= 2 and session.service_list_opened == 0, "ok/info infobar only")
+    press_player(player, "left"); press_player(player, "right")
+    check(player.playlist_index == 1, "seek keys do not zap")
+    # EXIT: مشغّل -> قائمة (مزامنة فهرس) -> بوابات -> خروج نهائي -> إعادة فتح
+    press_player(player, "cancel")
+    check(player.closed_count == 1, "player closed")
+    check(str(session.nav.current) == str(session.nav.previous), "previous restored after player")
+    check(media.closed_count == 0 and media["actions"].enabled, "media re-enabled after player")
+    check(media["list"].index == 1 and media.current_item().name == "Channel 2", "back at ch2 in list")
+    press(media, "cancel")
+    check(media.closed_count == 1, "media closed")
+    check(portal.closed_count == 0 and portal["actions"].enabled, "portal re-enabled after media")
+    press(portal, "cancel")
+    check(portal.closed_count == 1, "final exit closes portal")
+    check(session.dialog_stack == [], "dialog stack empty after final exit")
+    portal2 = session.open(PortalScreen, data_dir=DATA, storage=storage, sources=[], executor=SYNC)
+    check(portal2["actions"].enabled, "reopened plugin actions enabled")
+    press(portal2, "cancel")
+    check(portal2.closed_count == 1 and session.dialog_stack == [], "reopened plugin exits")
+
+def sc_player_zap_slow_and_failure():
+    # حلّ بطيء: الأحدث يفوز؛ فشل حلّ لا يعلّق ولا يغيّر القناة
+    session = Session(); storage = Storage(DATA); manual = Manual()
+    items = _three_channels() + [MediaItem(id="9", name="ZZ Broken", kind=MediaKind.LIVE,
+                                           stream_url="file:///etc/passwd")]
+    media = session.open(MediaScreen, items=items, storage=storage, executor=SYNC)
+    media["list"].index = 0
+    press(media, "ok")
+    player = MoviePlayer.instances[0]
+    media.executor = manual  # حلّ zap يدوي بطيء
+    press_player(player, "up")   # هدف 1 معلّق
+    press_player(player, "up")   # هدف 2 أحدث
+    check(len(manual.jobs) == 2, "two zap jobs queued")
+    manual.run_all(); fire_timers()
+    check(player.playlist_index == 2, "latest zap wins, index=%d" % player.playlist_index)
+    check(str(session.nav.current).endswith("/3.ts:Channel 3"), "playing latest")
+    media.executor = SYNC
+    press_player(player, "up")   # Broken: مخطط غير صالح
+    check(player.playlist_index == 2, "failed zap keeps channel")
+    check(player._last_zap_error, "zap error recorded")
+    check(str(session.nav.current).endswith("/3.ts:Channel 3"), "still playing ch3")
+    press_player(player, "cancel")
+    check(player.closed_count == 1, "player exits after failed zap")
+    press(media, "cancel"); check(media.closed_count == 1, "media exits")
+
+def sc_deferred_close_and_execbegin():
+    # AnimationSetup يؤجل doClose: الشاشة لا تبقى بلا أزرار قبل القبول،
+    # وexecBegin يعيد تفعيل الأزرار والمؤقّت بعد رجوع ابن.
+    session = Session(); storage = Storage(DATA)
+    portal = session.open(PortalScreen, data_dir=DATA, storage=storage, sources=[], executor=SYNC)
+    media = session.open(MediaScreen, items=_three_channels(), storage=storage, executor=SYNC)
+    check(not portal["actions"].enabled and media["actions"].enabled, "execEnd/Begin map states")
+    Screen.defer_close = True
+    try:
+        press(media, "cancel")
+        check(media.closed_count == 0, "doClose deferred")
+        check(media["actions"].enabled, "actions stay enabled until close accepted")
+        press(media, "cancel")  # لا طلب إغلاق ثانٍ يربك الجلسة
+        check(len(session._pending_close) == 1, "single pending close")
+        session.process_delay()
+    finally:
+        Screen.defer_close = False
+    check(media.closed_count == 1, "deferred close completed")
+    check(portal["actions"].enabled, "portal actions re-enabled on execBegin")
+    press(portal, "cancel")
+    check(portal.closed_count == 1 and session.dialog_stack == [], "final exit after deferred close")
+
+
 SCENARIOS = {
     "screens_all_buttons": sc_screens_all_buttons,
     "m3u_movieplayer": sc_m3u_movieplayer,
@@ -553,6 +727,9 @@ SCENARIOS = {
     "close_failure_retry": sc_close_failure_retry,
     "dict_items_regression": sc_dict_items_regression,
     "ui_thread_delivery": sc_ui_thread_delivery,
+    "player_zap_and_exit_chain": sc_player_zap_and_exit_chain,
+    "player_zap_slow_and_failure": sc_player_zap_slow_and_failure,
+    "deferred_close_and_execbegin": sc_deferred_close_and_execbegin,
 }
 SCENARIOS[scenario]()
 print("SIMULATION_OK", scenario)
@@ -575,6 +752,15 @@ class TestEnigma2Simulation(unittest.TestCase):
 
     def test_m3u_channel_opens_movieplayer_and_restores(self):
         self.run_scenario("m3u_movieplayer")
+
+    def test_player_zap_and_exit_chain(self):
+        self.run_scenario("player_zap_and_exit_chain")
+
+    def test_player_zap_slow_and_failure(self):
+        self.run_scenario("player_zap_slow_and_failure")
+
+    def test_deferred_close_and_execbegin(self):
+        self.run_scenario("deferred_close_and_execbegin")
 
     def test_exit_during_load_callback_after_close(self):
         self.run_scenario("exit_during_load")
