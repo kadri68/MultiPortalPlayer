@@ -35,6 +35,7 @@ def create_provider(source: Source, **kwargs) -> BaseProvider:
     """إنشاء المزوّد المناسب حسب `source.type` (stalker/xtream/...)."""
     stype = SourceType.from_value(getattr(source, "type", SourceType.UNKNOWN))
     if stype is SourceType.XTREAM:
+        kwargs.pop("data_dir", None)
         return XtreamProvider(source, **kwargs)
     if stype is SourceType.STALKER:
         return StalkerProvider(source, **kwargs)

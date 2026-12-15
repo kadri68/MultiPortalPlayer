@@ -310,6 +310,7 @@ from MultiPortalPlayer.ui.portals_screen import PortalScreen
 from MultiPortalPlayer.ui.media_screen import MediaScreen
 from MultiPortalPlayer.ui.subtitles_screen import SubtitlesScreen
 from MultiPortalPlayer.ui.about_screen import AboutScreen
+from MultiPortalPlayer.ui.settings_screen import SettingsScreen
 import MultiPortalPlayer.ui.media_screen as media_module
 from MultiPortalPlayer.ui import crash_logger
 
@@ -399,7 +400,7 @@ def sc_screens_all_buttons():
     for key in ("info", "red", "yellow", "green", "green", "green", "blue", "menu"):
         press(media, key)
     subs = [x for x in session.opened if isinstance(x, SubtitlesScreen)][-1]
-    about = [x for x in session.opened if isinstance(x, AboutScreen)][-1]
+    about = [x for x in session.opened if isinstance(x, SettingsScreen)][-1]
     for scr in (subs, about):
         for key in ("ok", "red", "green", "yellow", "blue", "menu", "info",
                     "up", "down", "left", "right"):
@@ -695,25 +696,27 @@ def sc_player_zap_and_exit_chain():
     check(session.service_list_opened == 0, "no device service list on up")
     check(media["list"].index == 1, "list selection synced")
     press_player(player, "channelup")
-    check(player.playlist_index == 2, "CH+ to ch3")
+    check(player.playlist_index == 1, "CH+ opens active list")
+    press_player(player, "up")
+    check(player.playlist_index == 2, "up to ch3")
     press_player(player, "up")
     check(player.playlist_index == 0, "wrap to ch1")
     press_player(player, "down")
     check(player.playlist_index == 2, "down wraps to ch3")
     press_player(player, "channeldown")
-    check(player.playlist_index == 1, "CH- to ch2")
+    check(player.playlist_index == 2, "CH- opens recent list")
     check(session.service_list_opened == 0, "no device list during zap")
     # OK/INFO شريط معلومات فقط؛ left/right seek افتراضي
-    press_player(player, "ok"); press_player(player, "info")
+    press_player(player, "ok"); session._dialog_closed(session.dialog_stack[-1]); press_player(player, "info")
     check(player._infobar_shown >= 2 and session.service_list_opened == 0, "ok/info infobar only")
     press_player(player, "left"); press_player(player, "right")
-    check(player.playlist_index == 1, "seek keys do not zap")
+    check(player.playlist_index == 2, "seek keys do not zap")
     # EXIT: مشغّل -> قائمة (مزامنة فهرس) -> بوابات -> خروج نهائي -> إعادة فتح
     press_player(player, "cancel")
     check(player.closed_count == 1, "player closed")
     check(str(session.nav.current) == str(session.nav.previous), "previous restored after player")
     check(media.closed_count == 0 and media["actions"].enabled, "media re-enabled after player")
-    check(media["list"].index == 1 and media.current_item().name == "Channel 2", "back at ch2 in list")
+    check(media["list"].index == 2 and media.current_item().name == "Channel 3", "back at ch3 in list")
     press(media, "cancel")
     check(media.closed_count == 1, "media closed")
     check(portal.closed_count == 0 and portal["actions"].enabled, "portal re-enabled after media")
@@ -801,10 +804,10 @@ def sc_device_list_and_player():
               "refresh does not reset cursor")
         press(media, "up")
         check(media.current_item().name == "Channel 2", "up to second")
-        press(media, "right")  # صفحة لأسفل مع تقييد بالحد
-        check(media.selected_index == 2, "page down clamped")
-        press(media, "left")
-        check(media.selected_index == 0, "page up clamped")
+        press(media, "right")  # التصنيف التالي
+        check(media.selected_index == 0, "right cycles category, reset")
+        press(media, "left")  # التصنيف السابق (رجوع للكل)
+        check(media.selected_index == 0, "left cycles category back")
         press(media, "down")
         # OK يفتح العنصر المحدد فعلياً (الثاني) ومشغّلنا الخاص موضعياً
         press(media, "ok")
@@ -858,7 +861,7 @@ def sc_raw_direction_keys():
     check(len(raw.bindings) == 1, "portal raw bound once: %r" % raw.bindings)
     media = session.open(MediaScreen, items=_three_channels(), storage=storage, executor=SYNC)
     check(len(raw.bindings) == 1, "only foreground screen raw bound (portal execEnd unbound)")
-    check(media["list"].selection_enabled is True, "list selection explicitly enabled")
+    check(media["list"].selection_enabled is False, "blue selection bar hidden")
     # ضغطة خام تحرك مرة واحدة؛ وصولها عبر ActionMap بعدها ازدواج يُمنع
     check(raw.dispatch(KEY_DOWN, 0) == 1, "raw down handled")
     fire_timers()
@@ -868,10 +871,13 @@ def sc_raw_direction_keys():
     check(raw.dispatch(KEY_DOWN, 1) == 1 and media.selected_index == 1, "break flag no move")
     check(raw.dispatch(KEY_DOWN, 2) == 1, "repeat flag handled")
     fire_timers(); check(media.selected_index == 2, "repeat moved to 2")
-    check(raw.dispatch(KEY_LEFT, 0) == 1, "raw left handled")
-    fire_timers(); check(media.selected_index == 0, "left page up clamped 0")
+    # LEFT/RIGHT في شاشة القنوات = التصنيف السابق/التالي (طلب المستخدم)
     check(raw.dispatch(KEY_RIGHT, 0) == 1, "raw right handled")
-    fire_timers(); check(media.selected_index == 2, "right page down clamped 2")
+    fire_timers(); check(media.selected_index == 0, "right cycles category, selection reset")
+    check(raw.dispatch(KEY_LEFT, 0) == 1, "raw left handled")
+    fire_timers(); check(media.selected_index == 0, "left cycles category back")
+    press(media, "down"); press(media, "down")
+    check(media.selected_index == 2, "down twice back to third")
     check(raw.dispatch(999, 0) == 0, "unknown key left to system")
     log_text = open(LOG).read()
     check("key.direction" in log_text and "down index 0->1" in log_text,
@@ -887,11 +893,11 @@ def sc_raw_direction_keys():
     press_player(player, "up")
     check(player.playlist_index == 0, "player ActionMap duplicate suppressed")
     check(raw.dispatch(KEY_CHANNELDOWN, 0) == 1, "raw CH- handled")
-    fire_timers(); check(player.playlist_index == 2, "CH- wraps to ch3")
+    fire_timers(); check(player.playlist_index == 0, "CH- opens recent list")
     check(raw.dispatch(KEY_CHANNELUP, 2) == 1, "raw CH+ repeat handled")
-    fire_timers(); check(player.playlist_index == 0, "CH+ wraps to ch1")
-    check(raw.dispatch(KEY_LEFT, 0) == 0, "left not intercepted in player (seek)")
-    check(raw.dispatch(KEY_RIGHT, 0) == 0, "right not intercepted in player (seek)")
+    fire_timers(); check(player.playlist_index == 0, "CH+ opens active list")
+    check(raw.dispatch(KEY_LEFT, 0) == 1, "left opens recent list")
+    check(raw.dispatch(KEY_RIGHT, 0) == 1, "right opens active list")
     check(session.movie_selection_opened == 0 and session.service_list_opened == 0,
           "no device windows on raw zap")
     check("player.zap" in open(LOG).read(), "zap logged")

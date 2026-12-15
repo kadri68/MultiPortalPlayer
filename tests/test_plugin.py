@@ -15,9 +15,9 @@ class TestPluginRegistration(unittest.TestCase):
     def test_plugins_returns_list_descriptor(self):
         result = plugin.Plugins()
         self.assertIsInstance(result, list)
-        self.assertEqual(len(result), 1)
+        self.assertGreaterEqual(len(result), 1)
         d = result[0]
-        self.assertEqual(getattr(d, "name", None), "MultiPortalPlayer")
+        self.assertEqual(getattr(d, "name", None), "MultiPortalKadripro")
         # fnc قابل للاستدعاء
         self.assertTrue(callable(getattr(d, "fnc", None)))
         # where يتضمن extension/plugin

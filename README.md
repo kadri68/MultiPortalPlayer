@@ -2,9 +2,9 @@
 
 إضافة **Enigma2** متعددة المصادر مكتوبة بـ **Python**، مستوحاة من قدرات **MultiStalker Pro** ومطوّرة لتكون أكثر مرونة وقابلية للتوسع، **قابلة للنشر والتطوير المستمر على GitHub**. واجهات **FHD**، خيوط منفصلة للشبكة، معمارية نظيفة.
 
-- **الإصدار:** `1.2.2`
-- **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ لم يُختبر على جهاز حقيقي بعد)
-- **الاختبارات:** `python3 -m unittest discover -s tests` → **373 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
+- **الإصدار:** `2.7.3`
+- **اللغة:** Python 3.8+ (مُختبر محلياً على 3.14؛ **OpenATV / VU+ Zero 4K + Python 3.12** هدف تشغيلي؛ مُختبر على VU+ Zero 4K / OpenATV)
+- **الاختبارات:** `python3 -m unittest discover -s tests` → **398 اختباراً** (تُنفَّذ فعلياً؛ تمرّ بلا تحذيرات)
 - **الحزمة:** `.ipk` عبر `build_ipk.sh` (`Architecture: all` لـ VU+ Zero 4K؛ `ARCH=all` محمول)
 
 ---
@@ -94,7 +94,7 @@ SRC_DIR=src CONTROL_DIR=CONTROL sh build_ipk.sh
 ```sh
 python3 -m unittest discover -s tests -v
 ```
-**373 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`** إضافة إلى محاكاة Enigma2 بوحدات وهمية في عملية منفصلة. لا تُعدّل الملفات الموجودة.
+**398 اختباراً** (تُنفَّذ فعلياً؛ صفر فشل؛ بلا تحذيرات `ResourceWarning`/`SyntaxWarning`). اختبارات المزوّدات/SubDL تستخدم **خادم HTTP وهمي محلي**. الواجهات تُختبر **بدون `enigma`** إضافة إلى محاكاة Enigma2 بوحدات وهمية في عملية منفصلة. لا تُعدّل الملفات الموجودة.
 
 ---
 
@@ -136,7 +136,7 @@ sources = load_sources("examples/sources.json")
 
 ## مفتاح SubDL (من ملف TXT — لا مفتاح مدمج)
 
-منذ 1.1.1 **لا يوجد أي مفتاح SubDL مدمج في الكود** (المفتاح القديم المنشور أُلغي ويجب عدم استعماله). ضع مفتاحك الخاص في ملف نصي بمجلد بيانات الإضافة على الجهاز:
+منذ 1.1.0 **لا يوجد أي مفتاح SubDL مدمج في الكود** (المفتاح القديم المنشور مكشوف في تاريخ Git ويجب إلغاؤه من حساب SubDL وعدم استعماله). ضع مفتاحك الخاص في ملف نصي بمجلد بيانات الإضافة على الجهاز:
 
 ```
 /etc/enigma2/MultiPortalPlayer/subdl_key.txt
@@ -280,7 +280,7 @@ python3 -m pip install -r simulation/requirements-screenshots.txt
 ```sh
 git clone https://github.com/<user>/MultiPortalPlayer.git
 cd MultiPortalPlayer
-python3 -m unittest discover -s tests      # تأكد 373 OK
+python3 -m unittest discover -s tests      # تأكد 376 OK
 # عدّل وحدة واحدة + أضف اختباراً، ثم commit
 git checkout -b feature/my-feature
 git add -A && git commit -m "feat: ..." && git push -u origin feature/my-feature

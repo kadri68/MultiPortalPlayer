@@ -602,6 +602,10 @@ def parse_source_line(line: str) -> Optional[Source]:
     # تعليقات
     if raw.startswith("#") or raw.startswith(";") or raw.startswith("//"):
         return None
+    # سطور كود برمجي تسربت لملف الحسابات (مثل print(f"...")) ليست مصادر
+    if raw.startswith(("print(", "import ", "from ", "def ", "class ",
+                       "echo ", "wget ", "curl ", "opkg ", "python")):
+        return None
     # تعليق آخر السطر ` #...` دون قطع # داخل اقتباس أو رابط
     raw = _strip_inline_comment(raw).strip()
     if not raw:
@@ -790,21 +794,65 @@ def load_all_sources(directory: Union[str, os.PathLike],
     return sources
 
 
+def _canonical_source_url(src: Source) -> str:
+    url = (src.url or "").strip()
+    if src.type == SourceType.STALKER and url:
+        if "://" not in url:
+            url = "http://" + url
+        low = url.lower()
+        if low.endswith("/c/index.html"):
+            url = url[: -len("/index.html")]
+        elif low.endswith("/index.html"):
+            url = url[: -len("/index.html")]
+    return url.rstrip("/").lower()
+
+
 def deduplicate_sources(sources: List[Source]) -> List[Source]:
-    """إزالة التكرار بالمفتاح الفريد مع الحفاظ على الترتيب."""
+    """إزالة التكرار بالمفتاح الفريد مع الحفاظ على الترتيب.
+
+    بوابة Stalker ظهرت أيضاً كمصدر M3U بنفس الرابط (من قراءة سطر الهوست
+    وحده) تُحذف نسخة M3U منها؛ القائمة الحقيقية (.m3u/.m3u8) تبقى.
+    """
+    stalker_urls = {_canonical_source_url(src) for src in sources
+                    if src.type == SourceType.STALKER}
+    # بوابات لها حسابات كاملة بـ MAC: نسخة البوابة وحدها بلا MAC
+    # (من سطر عنوان القسم) ليست حساباً إضافياً.
+    stalker_urls_with_mac = {_canonical_source_url(src) for src in sources
+                             if src.type == SourceType.STALKER and src.mac}
     seen = set()
     out: List[Source] = []
     for src in sources:
+        url_key = _canonical_source_url(src)
+        if (src.type == SourceType.M3U and url_key in stalker_urls
+                and not url_key.endswith((".m3u", ".m3u8"))):
+            continue
+        if (src.type == SourceType.STALKER and not src.mac
+                and url_key in stalker_urls_with_mac):
+            continue
         k = (
             src.type.value,
-            (src.url or "").rstrip("/").lower(),
-            (src.mac or "").upper(),
+            url_key,
+            (normalize_mac(src.mac) or (src.mac or "")).upper(),
             (src.username or "").lower(),
             src.password or "",
             src.token or "",
             src.profile or "",
         )
         if k in seen:
+            # ادمج تاريخ الصلاحية المكتوب بجانب MAC إن وُجد في النسخة المكررة.
+            hint = (getattr(src, "extra", None) or {}).get("expiry_hint")
+            if hint:
+                for kept in out:
+                    kept_key = (
+                        kept.type.value, _canonical_source_url(kept),
+                        (normalize_mac(kept.mac) or (kept.mac or "")).upper(),
+                        (kept.username or "").lower(), kept.password or "",
+                        kept.token or "", kept.profile or "")
+                    if kept_key == k and not (
+                            getattr(kept, "extra", None) or {}).get(
+                            "expiry_hint"):
+                        kept.extra = dict(getattr(kept, "extra", None) or {})
+                        kept.extra["expiry_hint"] = hint
             continue
         seen.add(k)
         out.append(src)

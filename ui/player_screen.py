@@ -24,13 +24,13 @@ from typing import Any, Callable, List, Optional
 try:
     from .crash_logger import append_log, log_exception
     from .base_screen import (KEY_CHANNELDOWN, KEY_CHANNELUP, KEY_DOWN,
-                              KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
+                              KEY_LEFT, KEY_RIGHT, KEY_LEFT, KEY_RIGHT, KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
                               unbind_raw_keys)
     from ..redact import redact_text
 except ImportError:  # pragma: no cover
     from crash_logger import append_log, log_exception  # type: ignore
     from base_screen import (KEY_CHANNELDOWN, KEY_CHANNELUP, KEY_DOWN,  # type: ignore
-                             KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
+                             KEY_LEFT, KEY_RIGHT, KEY_LEFT, KEY_RIGHT, KEY_UP, RAW_DEDUPE_SECONDS, bind_raw_keys,
                              unbind_raw_keys)
     from redact import redact_text  # type: ignore
 
@@ -46,8 +46,78 @@ except Exception:  # noqa: BLE001 - غيابه يعني سقوط MediaScreen ا�
 _VALID_SCHEMES = ("http", "https", "rtsp", "rtmp", "udp", "rtp")
 
 
+
+try:
+    from Screens.Screen import Screen as _ScreenBase  # type: ignore
+except Exception:  # noqa: BLE001
+    _ScreenBase = object  # type: ignore
+
+
+class SeekbarOverlayScreen(_ScreenBase):  # type: ignore[misc,valid-type]
+    """طبقة شريط تمرير مرئي فوق الفيلم/المسلسل فقط."""
+
+    skin = """
+    <screen name="MppSeekbarOverlay" position="0,0" size="1920,1080" flags="wfNoBorder" backgroundColor="transparent">
+      <eLabel position="110,930" size="1700,110" backgroundColor="#101820" zPosition="10" />
+      <widget name="seekLabel" position="140,940" size="1640,46" font="Regular;36" foregroundColor="#ffffff" backgroundColor="#101820" halign="center" valign="center" zPosition="11" transparent="1" />
+      <widget name="seekBar" position="140,996" size="1640,20" backgroundColor="#3a4652" foregroundColor="#37c978" borderWidth="1" borderColor="#ffffff" zPosition="11" />
+    </screen>
+    """
+
+    def __init__(self, session=None, on_key=None):
+        self._on_key = on_key
+        try:
+            from Components.Label import Label  # type: ignore
+            from Components.ProgressBar import ProgressBar  # type: ignore
+            self["seekLabel"] = Label("")
+            self["seekBar"] = ProgressBar()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SeekbarOverlay components", exc)
+        if MOVIEPLAYER_AVAILABLE:
+            super().__init__(session)
+            try:
+                from Components.ActionMap import ActionMap  # type: ignore
+                self["seekActions"] = ActionMap(
+                    ["OkCancelActions", "DirectionActions",
+                     "InfobarShowHideActions"],
+                    {"cancel": lambda: self._key("exit"),
+                     "exit": lambda: self._key("exit"),
+                     "back": lambda: self._key("exit"),
+                     "right": lambda: self._key("right"),
+                     "left": lambda: self._key("left"),
+                     "ok": lambda: self._key("ok"),
+                     "info": lambda: self._key("ok")}, prio=-10)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("SeekbarOverlay actions", exc)
+        else:
+            self.session = session
+
+    def _key(self, name):
+        if callable(self._on_key):
+            self._on_key(name)
+
+    def update_seek(self, text, pct):
+        try:
+            self["seekLabel"].setText(text)
+            bar = self["seekBar"]
+            if hasattr(bar, "setValue"):
+                bar.setValue(pct)
+            elif hasattr(bar, "value"):
+                bar.value = pct
+        except Exception as exc:  # noqa: BLE001
+            log_exception("SeekbarOverlay update", exc)
+
+
 class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
     """MoviePlayer بتنقّل داخل قائمة الإضافة لا قنوات الجهاز."""
+
+    skin = """
+    <screen name="ChannelPlayerScreen" position="0,0" size="1920,1080" flags="wfNoBorder" backgroundColor="transparent">
+      <widget name="mppSeekBg" position="110,940" size="1700,96" backgroundColor="#101820" zPosition="10" />
+      <widget name="mppSeekLabel" position="140,950" size="1640,44" font="Regular;34" foregroundColor="#ffffff" backgroundColor="#101820" halign="center" valign="center" zPosition="11" transparent="1" />
+      <widget name="mppSeekBar" position="140,1002" size="1640,18" backgroundColor="#3a4652" foregroundColor="#37c978" borderWidth="1" borderColor="#ffffff" zPosition="11" />
+    </screen>
+    """
 
     def __init__(self, session: Any = None, serviceref: Any = None,
                  playlist_items: Optional[List[Any]] = None,
@@ -79,11 +149,18 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
         self._raw_key_callback = self._on_raw_key
         self._infobar_shown = 0
         self._last_zap_error: Optional[str] = None
+        self._last_seek_at = 0.0
+        self._last_seek_dir = 0
+        self._seek_count = 0
+        self._seekbar_until = 0.0
+        self._seekbar_timer = None
+        self._seekbar_overlay = None
         if MOVIEPLAYER_AVAILABLE:
             super().__init__(session, serviceref)
         else:  # pragma: no cover - MediaScreen لا يفتحه عند غياب MoviePlayer
             self.session = session
             self.serviceref = serviceref
+        self._install_seekbar()
         self._install_player_action_map()
         self._bind_raw_zap_keys()
         # تنظيف عند الإغلاق عبر onClose القياسية إن وُجدت
@@ -103,8 +180,8 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             return
         actions = {
             # InfobarChannelSelection
-            "switchChannelUp": self.zap_next,
-            "switchChannelDown": self.zap_previous,
+            "switchChannelUp": self.show_active_list,
+            "switchChannelDown": self.show_recent_list,
             "switchChannelList": self.show_infobar,
             "zapUp": self.zap_next,
             "zapDown": self.zap_previous,
@@ -121,7 +198,7 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             "movieList": self.show_infobar,
             "showMovieList": self.show_infobar,
             # OkCancelActions / InfobarShowHideActions
-            "ok": self.show_infobar,
+            "ok": self.show_channel_info,
             "info": self.show_infobar,
             "cancel": self.close_player,
             "exit": self.close_player,
@@ -164,8 +241,21 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
 
     def _on_raw_key(self, key: Any, flag: Any = 0, *args: Any) -> int:
         """callback eActionMap: 1=handled؛ left/right لا تُعترض (seek)."""
-        delta = {KEY_UP: 1, KEY_CHANNELUP: 1,
-                 KEY_DOWN: -1, KEY_CHANNELDOWN: -1}.get(key)
+        if key in (KEY_CHANNELUP, KEY_RIGHT):
+            if flag == 0:
+                if key == KEY_RIGHT and self._is_vod():
+                    self.seek_relative(1)
+                else:
+                    self.show_active_list()
+            return 1
+        if key in (KEY_CHANNELDOWN, KEY_LEFT):
+            if flag == 0:
+                if key == KEY_LEFT and self._is_vod():
+                    self.seek_relative(-1)
+                else:
+                    self.show_recent_list()
+            return 1
+        delta = {KEY_UP: 1, KEY_DOWN: -1}.get(key)
         if delta is None:
             return 0
         if getattr(self, "_player_closed", False):
@@ -189,6 +279,8 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
             result = super_exec(*args)
         if not getattr(self, "_player_closed", False):
             self._bind_raw_zap_keys()
+            if self._is_vod():
+                self.show_seekbar()
         return result
 
     def execEnd(self, *args: Any) -> Any:  # noqa: N802 - واجهة Enigma2
@@ -252,8 +344,229 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
     # ------------------------------------------------------------------
     # شريط المعلومات / الإغلاق
     # ------------------------------------------------------------------
+
+    def _show_choice(self, title, entries):
+        try:
+            from Screens.ChoiceBox import ChoiceBox
+            self.session.openWithCallback(self._choice_made, ChoiceBox,
+                                          title=title, list=entries)
+        except Exception as exc:
+            log_exception("player choice", exc)
+            self.show_infobar()
+
+    def _is_vod(self) -> bool:
+        item = self.current_playlist_item() if hasattr(
+            self, "_playlist") else None
+        kind = getattr(getattr(item, "kind", None), "value",
+                       getattr(item, "kind", ""))
+        return str(kind).lower() in ("vod", "movie", "series", "episode")
+
+
+    # ------------------------------------------------------------------
+    # شريط تمرير مرئي للأفلام/المسلسلات فقط
+    # ------------------------------------------------------------------
+    def _install_seekbar(self) -> None:
+        if not MOVIEPLAYER_AVAILABLE:
+            return
+        try:
+            from Components.Label import Label  # type: ignore
+            from Components.ProgressBar import ProgressBar  # type: ignore
+            self["mppSeekBg"] = Label("")
+            self["mppSeekLabel"] = Label("")
+            self["mppSeekBar"] = ProgressBar()
+            self._seekbar_set_visible(False)
+            from enigma import eTimer  # type: ignore
+            self._seekbar_timer = eTimer()
+            self._seekbar_timer.callback.append(self._seekbar_tick)
+            self._seekbar_timer.start(1000, False)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("ChannelPlayer seekbar install", exc)
+
+    def _seekbar_set_visible(self, visible: bool) -> None:
+        for name in ("mppSeekBg", "mppSeekLabel", "mppSeekBar"):
+            try:
+                comp = self[name]
+            except Exception:
+                continue
+            for target in (comp, getattr(comp, "instance", None)):
+                fn = getattr(target, "show" if visible else "hide", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001
+                        log_exception("seekbar visibility", exc)
+                    break
+
+    @staticmethod
+    def _fmt_time(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        h, rem = divmod(seconds, 3600)
+        m, s = divmod(rem, 60)
+        return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+    def _seekbar_tick(self) -> None:
+        if getattr(self, "_player_closed", False):
+            return
+        if not self._is_vod():
+            self._seekbar_set_visible(False)
+            return
+        if _time.monotonic() > getattr(self, "_seekbar_until", 0.0):
+            self._seekbar_set_visible(False)
+            self._close_seekbar_overlay()
+            return
+        self._seekbar_refresh()
+
+    def _seekbar_refresh(self) -> None:
+        pos = length = None
+        try:
+            service = self.session.nav.getCurrentService()
+            seek = service.seek() if service is not None else None
+            if seek is not None:
+                r = seek.getPlayPosition()
+                if isinstance(r, (tuple, list)) and len(r) >= 2 and not r[0]:
+                    pos = r[1] / 90000.0
+                r = seek.getLength()
+                if isinstance(r, (tuple, list)) and len(r) >= 2 and not r[0] and r[1] > 0:
+                    length = r[1] / 90000.0
+        except Exception as exc:  # noqa: BLE001
+            log_exception("ChannelPlayer seekbar position", exc)
+        if pos is not None and length and pos > length:
+            pos, length = length, pos  # بعض الخدمات تعيد القيمتين معكوستين
+        try:
+            if pos is not None and length:
+                pct = max(0, min(100, int(pos * 100 / length)))
+                text = "%s / %s  (%d%%)   ◀ ▶ تقديم/تأخير" % (
+                    self._fmt_time(pos), self._fmt_time(length), pct)
+            elif pos is not None:
+                pct = 0
+                text = "%s   ◀ ▶ تقديم/تأخير" % self._fmt_time(pos)
+            else:
+                pct = 0
+                text = "◀ ▶ تقديم/تأخير"
+            self["mppSeekLabel"].setText(text)
+            bar = self["mppSeekBar"]
+            if hasattr(bar, "setValue"):
+                bar.setValue(pct)
+            elif hasattr(bar, "value"):
+                bar.value = pct
+            overlay = getattr(self, "_seekbar_overlay", None)
+            if overlay is not None:
+                overlay.update_seek(text, pct)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("ChannelPlayer seekbar refresh", exc)
+
+    def _close_seekbar_overlay(self) -> None:
+        overlay = getattr(self, "_seekbar_overlay", None)
+        self._seekbar_overlay = None
+        if overlay is not None:
+            try:
+                overlay.close()
+            except Exception as exc:  # noqa: BLE001
+                log_exception("seekbar overlay close", exc)
+
+    def _seekbar_overlay_key(self, name: str) -> None:
+        if name == "exit":
+            self._close_seekbar_overlay()
+            self.close_player()
+        elif name == "right":
+            self.seek_relative(1)
+        elif name == "left":
+            self.seek_relative(-1)
+        elif name == "ok":
+            self.show_seekbar()
+
+    def show_seekbar(self, seconds: float = 6.0) -> None:
+        if not self._is_vod():
+            return
+        self._seekbar_until = _time.monotonic() + seconds
+        if getattr(self, "_seekbar_overlay", None) is None and MOVIEPLAYER_AVAILABLE:
+            try:
+                self._seekbar_overlay = self.session.open(
+                    SeekbarOverlayScreen, self._seekbar_overlay_key)
+            except Exception:  # noqa: BLE001
+                self._seekbar_overlay = None
+        self._seekbar_refresh()
+        self._seekbar_set_visible(True)
+
+    def seek_relative(self, direction: int) -> bool:
+        """فيلم/مسلسل: يمين/يسار تقديم/تأخير 30ث، تكرار سريع 5د."""
+        now = _time.monotonic()
+        if direction == self._last_seek_dir and now - self._last_seek_at < 1.5:
+            self._seek_count += 1
+        else:
+            self._seek_count = 1
+        self._last_seek_dir = direction
+        self._last_seek_at = now
+        seconds = 300 if self._seek_count >= 3 else 30
+        try:
+            service = self.session.nav.getCurrentService()
+            seek = service.seek() if service is not None else None
+            if seek is None:
+                self.show_seekbar()
+                return False
+            seek.seekRelative(direction, seconds * 90000)
+            append_log("player.seek", "dir=%+d seconds=%d" % (direction, seconds))
+            self.show_seekbar()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log_exception("ChannelPlayer seek", exc)
+            self.show_seekbar()
+            return False
+
+    def show_active_list(self, *args):
+        entries = [(item.name, index) for index, item in enumerate(self._playlist)]
+        self._show_choice("قنوات المجموعة النشطة", entries)
+        return True
+
+    def show_recent_list(self, *args):
+        recent = list(reversed(self._playlist[-25:]))
+        base = len(self._playlist) - len(recent)
+        entries = [(item.name, base + len(recent) - 1 - i)
+                   for i, item in enumerate(recent)]
+        self._show_choice("سجل المشاهدة", entries)
+        return True
+
+    def _choice_made(self, choice):
+        if not choice:
+            return
+        index = choice[1]
+        if 0 <= index < len(self._playlist):
+            self._playlist_index = index - 1
+            self.zap_next()
+
+
+    def show_channel_info(self, *args):
+        self._infobar_shown += 1
+        if self._is_vod():
+            self.show_seekbar()
+        item = self._playlist[self._playlist_index] if self._playlist else None
+        if item is None:
+            text = "قناة"
+        else:
+            quality = "—"
+            for badge in ("4K", "FHD", "UHD", "HD", "SD"):
+                if badge in (item.name or "").upper():
+                    quality = badge
+                    break
+            lines = [item.name,
+                     "المجموعة: %s" % (item.group or item.category_name or "—"),
+                     "الرقم: %s   الجودة: %s" % (item.number or "—", quality)]
+            epg = getattr(item, "epg_text", None)
+            if epg:
+                lines.append(epg)
+            text = "\n".join(lines)
+        try:
+            from Screens.MessageBox import MessageBox
+            self.session.open(MessageBox, text, MessageBox.TYPE_INFO, timeout=6)
+        except Exception as exc:
+            log_exception("channel info", exc)
+            self.show_infobar()
+        return True
+
     def show_infobar(self) -> bool:
         self._infobar_shown += 1
+        if self._is_vod():
+            self.show_seekbar()
         for name in ("doShow", "showInfobar", "toggleShow"):
             fn = getattr(super(), name, None) if MOVIEPLAYER_AVAILABLE else None
             if callable(fn):
@@ -288,6 +601,12 @@ class ChannelPlayerScreen(_MoviePlayerBase):  # type: ignore[misc,valid-type]
 
     def _cleanup_player(self) -> None:
         self._player_closed = True
+        try:
+            if self._seekbar_timer is not None:
+                self._seekbar_timer.stop()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("seekbar timer stop", exc)
+        self._seekbar_set_visible(False)
         self._unbind_raw_zap_keys()
         self._zap_seq += 1
         self._zap_target = None

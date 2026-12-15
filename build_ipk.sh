@@ -6,7 +6,7 @@
 #   <name>_<version>_<arch>.ipk  →  /usr/lib/enigma2/python/Plugins/Extensions/<PACKAGE_NAME>
 #
 # قابل للتخصيص عبر متغيرات البيئة:
-#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (1.2.2)  ARCH (all)
+#   PACKAGE_NAME (MultiPortalPlayer)  VERSION (2.8.0)  ARCH (all)
 #   MAINTAINER  DESCRIPTION  DEPENDS
 #     إن عُيّنت صراحة في البيئة تُطبَّق فعلاً على control المنسوخ
 #     (Maintainer/Description/Depends)؛ وإن لم تُعيَّن تبقى قيم
@@ -42,7 +42,7 @@ SRC_DIR_SET="${SRC_DIR+set}"
 
 # --- إعدادات -------------------------------------------------------------
 PACKAGE_NAME="${PACKAGE_NAME:-MultiPortalPlayer}"
-VERSION="${VERSION:-1.2.2}"
+VERSION="${VERSION:-2.8.0}"
 ARCH="${ARCH:-all}"   # VU+ Zero 4K / OpenATV محمول؛ ARCH=armv7ahf-neon اختياري
 MAINTAINER="${MAINTAINER:-الأستاذ محمد قادري <kadri68@gmail.com>}"
 DESCRIPTION="${DESCRIPTION:-MultiPortalPlayer — Enigma2 multi-source IPTV plugin (Stalker/Xtream/M3U, favorites, resume, SubDL subtitles, advanced search, FHD UI)}"
@@ -83,7 +83,7 @@ echo "[build_ipk] control=$CONTROL_DIR"
 echo "[build_ipk] package_dir=$PACKAGE_DIR"
 
 # --- التحقق من المطلوب قبل أي نسخ ---------------------------------------
-REQUIRED_ROOT_FILES="__init__.py plugin.py redact.py models.py config_loader.py m3u_parser.py storage.py search.py developer.py m3u_auto.py plugin.png"
+REQUIRED_ROOT_FILES="__init__.py plugin.py redact.py app_settings.py i18n.py account_tools.py list_cache.py local_edits.py models.py config_loader.py m3u_parser.py storage.py search.py developer.py m3u_auto.py plugin.png"
 for f in $REQUIRED_ROOT_FILES; do
     [ -f "$SRC_DIR/$f" ] || fail "ملف مطلوب مفقود: $SRC_DIR/$f"
 done
@@ -160,6 +160,7 @@ done
 
 # --- ملف CONTROL/control -------------------------------------------------
 cp "$CONTROL_DIR/control" "$CONTROL_STAGE/control"
+if [ -f "$CONTROL_DIR/postinst" ]; then cp "$CONTROL_DIR/postinst" "$CONTROL_STAGE/postinst"; chmod 755 "$CONTROL_STAGE/postinst"; fi
 
 # تعيين حقل في control المنسوخ (يضيفه إن غاب، ويحذف أسطر استمراره القديمة)
 set_control_field() {

@@ -45,7 +45,7 @@ _TAB_LIVE = "live"
 _TAB_MOVIES = "movies"
 _TAB_SERIES = "series"
 _TABS = [_TAB_LIVE, _TAB_MOVIES, _TAB_SERIES]
-_TAB_LABELS = {_TAB_LIVE: "Live", _TAB_MOVIES: "Movies", _TAB_SERIES: "Series"}
+_TAB_LABELS = {_TAB_LIVE: "مباشر", _TAB_MOVIES: "أفلام", _TAB_SERIES: "مسلسلات"}
 # واجهة المزوّد الموحّدة لكل تبويب: (دالة التصنيفات، دالة العناصر)
 _PROVIDER_METHODS = {
     _TAB_LIVE: ("live_categories", "live_streams"),
@@ -60,17 +60,25 @@ _TAB_KINDS = {
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"]+")
 
 
-def _default_provider_factory(source: Any) -> Any:
+def _default_provider_factory(source: Any, data_dir: Any = None) -> Any:
     try:
         from ..providers import create_provider
     except ImportError:  # pragma: no cover
         from providers import create_provider  # type: ignore
-    return create_provider(source)
+    return create_provider(source, data_dir=data_dir)
 
 
 def _source_type_name(source: Any) -> str:
     value = getattr(getattr(source, "type", None), "value", None)
     return str(value or getattr(source, "type", "") or "").lower()
+
+
+def _clean_channel_name(name: str) -> str:
+    """تنظيف أسماء مشوّشة ببيانات tvg خام من المزوّد."""
+    text = str(name or "")
+    text = re.sub(r'tvg-[a-z-]+="[^"]*"', "", text)
+    text = re.sub(r'\s{2,}', " ", text).strip(" ,")
+    return text or str(name or "")
 
 
 class MediaScreen(SafeScreen):
@@ -79,7 +87,7 @@ class MediaScreen(SafeScreen):
     skin_name = SKIN_NAME
 
     def __init__(self, session: Any = None, *, items: Optional[List[MediaItem]] = None,
-                 resume_manager: Optional[ResumeManager] = None, title: str = "MultiPortalPlayer",
+                 resume_manager: Optional[ResumeManager] = None, title: str = "MultiPortalKadripro",
                  player_mode: Union[str, PlayerMode] = PlayerMode.AUTO,
                  source: Any = None, provider: Any = None,
                  provider_factory: Optional[Callable[..., Any]] = None,
@@ -100,6 +108,13 @@ class MediaScreen(SafeScreen):
         if self.storage is None and resume_manager is not None:
             self.storage = getattr(resume_manager, "storage", None)
         self.player_mode = PlayerMode.from_value(player_mode)
+        try:
+            from ..app_settings import load_settings as _ls3
+        except ImportError:
+            from app_settings import load_settings as _ls3  # type: ignore
+        _chosen = _ls3(self.data_dir).get("player", "auto") if self.data_dir else "auto"
+        if _chosen and _chosen != "auto":
+            self.player_mode = PlayerMode.from_value(_chosen)
         self.active_tab = _TAB_LIVE
         self.filter_text = ""
         self.sort_by = "name"
@@ -138,6 +153,11 @@ class MediaScreen(SafeScreen):
         self._episodes: Optional[List[MediaItem]] = None
         self._episodes_series: Optional[MediaItem] = None
         self.set_title(title)
+        try:
+            from Components.VideoWindow import VideoWindow
+            self["VideoPicture"] = VideoWindow(decoder=0)
+        except Exception as vw_exc:  # noqa: BLE001
+            log_exception("VideoWindow", vw_exc)
         if self._needs_remote_load():
             self.loading = True
             self.status = "جارٍ التحميل…"
@@ -164,8 +184,12 @@ class MediaScreen(SafeScreen):
     def _ensure_provider(self) -> Any:
         """إنشاء المزوّد + مصادقة صارمة (يُستدعى في خيط الخلفية فقط)."""
         if self.provider is None:
-            factory = self.provider_factory or _default_provider_factory
-            self.provider = _call_factory(factory, self.media_source)
+            if self.provider_factory is not None:
+                self.provider = _call_factory(self.provider_factory,
+                                              self.media_source)
+            else:
+                self.provider = _default_provider_factory(
+                    self.media_source, data_dir=self.data_dir)
         if self.provider is None:
             raise ValueError("لا مزوّد لهذا المصدر")
         if not self._authenticated:
@@ -189,6 +213,8 @@ class MediaScreen(SafeScreen):
         if not force and tab in self._loaded_tabs and not self._is_m3u():
             self.refresh()
             return
+        if not force and self._load_from_cache(tab):
+            return
         self._load_seq += 1
         seq = self._load_seq
         category = self.current_category(tab)
@@ -207,6 +233,20 @@ class MediaScreen(SafeScreen):
             fetch_categories = getattr(provider, cat_method, None)
             if callable(fetch_categories):
                 categories = list(fetch_categories() or [])
+                if categories:
+                    # المجموعات أولاً: تظهر فور جلبها بينما تُجلب
+                    # القنوات، دون تغيير طريقة الجلب أو الكاش.
+                    def _show_groups(cats=list(categories)):
+                        if seq != getattr(self, "_load_seq", -1) \
+                                or self.is_closed:
+                            return
+                        if not self._is_m3u():
+                            self._tab_categories[tab] = cats
+                        self.status = "جُلبت %d مجموعة، جارٍ جلب القنوات…" \
+                            % len(cats)
+                        self._invalidate_items_cache()
+                        self.refresh()
+                    self.enqueue_ui(_show_groups)
             fetch_items = getattr(provider, items_method, None)
             if not callable(fetch_items):
                 raise ValueError("المزوّد لا يدعم تبويب %s" % _TAB_LABELS[tab])
@@ -225,7 +265,8 @@ class MediaScreen(SafeScreen):
                 log_exception("MediaScreen.load_tab:%s" % tab, exc if isinstance(exc, Exception) else None)
             else:
                 self.error = None
-                self.status = ""
+                self.status = "جُلبت %d قناة في %d مجموعة" % (
+                    len(result["items"]), len(result["categories"]))
                 if self._is_m3u():
                     self.all_items = list(result["items"])
                     for loaded in _TABS:
@@ -235,10 +276,95 @@ class MediaScreen(SafeScreen):
                     if result["categories"] or tab not in self._tab_categories:
                         self._tab_categories[tab] = list(result["categories"])
                     self._loaded_tabs.add(tab)
+            if exc is None:
+                self._save_to_cache(tab, result["items"], result["categories"])
             self._invalidate_items_cache()
             self.refresh()
 
         self.run_background(work, on_done, executor=self.executor)
+
+    def _cache_key(self) -> str:
+        src = self.media_source
+        return str(getattr(src, "id", None) or getattr(src, "url", None)
+                   or self.title_text)
+
+    def _load_from_cache(self, tab: str) -> bool:
+        """قراءة القائمة من الذاكرة الداخلية إن وُجدت؛ لا شبكة."""
+        if not self.data_dir or self.media_source is None:
+            return False
+        try:
+            try:
+                from ..list_cache import load_list
+            except ImportError:
+                from list_cache import load_list  # type: ignore
+            cached = load_list(self.data_dir, self._cache_key(), tab)
+            if not cached:
+                return False
+            raw_items, raw_categories, saved_at = cached
+            if not raw_items:
+                return False
+            # قائمة M3U محلية تغيّر ملفها بعد الحفظ: اقرأ الملف من جديد
+            # بدل عرض ذاكرة قديمة (أو فارغة) لا تمثل الملف الحالي.
+            src_url = str(getattr(self.media_source, "url", "") or "")
+            if src_url.startswith(("file://", "/")):
+                import os as _os
+                local_path = src_url[7:] if src_url.startswith("file://") else src_url
+                try:
+                    if _os.path.getmtime(local_path) > saved_at:
+                        return False
+                except OSError as exc:
+                    log_exception("MediaScreen cache mtime", exc)
+            items = []
+            for raw in raw_items:
+                kind = raw.pop("kind", "live")
+                item = MediaItem(kind=MediaKind.from_value(kind)
+                                 if hasattr(MediaKind, "from_value") else MediaKind.LIVE,
+                                 **{k: v for k, v in raw.items()
+                                    if k in MediaItem.__dataclass_fields__})
+                items.append(item)
+            if self._is_m3u():
+                self.all_items = items
+                for loaded in _TABS:
+                    self._loaded_tabs.add(loaded)
+            else:
+                self._tab_items[tab] = items
+                cats = []
+                for c in raw_categories:
+                    cat = _LocalCategory(c.get("name") or "")
+                    cat.id = c.get("id")
+                    cats.append(cat)
+                self._tab_categories[tab] = cats
+                self._loaded_tabs.add(tab)
+            import time as _time
+            self.status = "من الذاكرة الداخلية — آخر تحديث %s — اضغط 0 للتحديث" % \
+                _time.strftime("%d-%m-%Y %H:%M", _time.localtime(saved_at))
+            self._invalidate_items_cache()
+            self.refresh()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log_exception("MediaScreen cache load", exc)
+            return False
+
+    def _save_to_cache(self, tab: str, items: Any, categories: Any) -> None:
+        if not self.data_dir or self.media_source is None:
+            return
+        try:
+            try:
+                from ..list_cache import save_list
+            except ImportError:
+                from list_cache import save_list  # type: ignore
+            save_list(self.data_dir, self._cache_key(), tab,
+                      list(items), list(categories))
+        except Exception as exc:  # noqa: BLE001
+            log_exception("MediaScreen cache save", exc)
+
+    def key_0(self) -> Any:
+        """0: تحديث القائمة من المصدر بطلب المستخدم وحفظها داخلياً."""
+        self._loaded_tabs.discard(self.active_tab)
+        if self._is_m3u():
+            self.all_items = []
+        self.load_tab(self.active_tab, force=True)
+        return self.model
 
     def _load_m3u_items(self) -> List[MediaItem]:
         if self.m3u_loader is not None:
@@ -307,7 +433,16 @@ class MediaScreen(SafeScreen):
         tab = tab or self.active_tab
         if not self._is_m3u() and (self.provider is not None or self.provider_factory is not None
                                    or self.media_source is not None):
-            return list(self._tab_categories.get(tab, []))
+            cats = list(self._tab_categories.get(tab, []))
+            try:
+                from ..app_settings import load_settings as _ls4
+            except ImportError:
+                from app_settings import load_settings as _ls4  # type: ignore
+            if not _ls4(self.data_dir).get("adult", False):
+                cats = [c for c in cats if not any(
+                    m in (getattr(c, "name", "") or "").lower()
+                    for m in ("adult", "xxx", "+18", "18+", "porn", "كبار"))]
+            return cats
         # M3U/ثابت: مجموعات محلية من العناصر نفسها (مخزّنة؛ قائمة كبيرة)
         cache_key = (tab, self._items_version)
         cached = self._categories_cache.get(cache_key)
@@ -334,7 +469,7 @@ class MediaScreen(SafeScreen):
             return categories[index - 1]
         return None
 
-    def cycle_category(self) -> Dict[str, Any]:
+    def cycle_category(self, step: int = 1) -> Dict[str, Any]:
         """YELLOW: تدوير فلتر التصنيف (الكل + تصنيفات المزوّد/مجموعات M3U)."""
         if self._episodes is not None:
             self.status = "التصنيف يُغيَّر من قائمة المسلسلات (EXIT للرجوع)"
@@ -342,7 +477,7 @@ class MediaScreen(SafeScreen):
             return self.model
         categories = self.categories_for()
         total = len(categories) + 1
-        index = (self._category_index.get(self.active_tab, 0) + 1) % total
+        index = (self._category_index.get(self.active_tab, 0) + step) % total
         self._category_index[self.active_tab] = index
         self.reset_selection()
         self._invalidate_items_cache()
@@ -354,6 +489,455 @@ class MediaScreen(SafeScreen):
             self.load_tab(self.active_tab, force=True)
         else:
             self.refresh()  # فلترة محلية
+        return self.model
+
+    def handle_right(self) -> Dict[str, Any]:
+        """RIGHT: التصنيف التالي (أخبار، وثائقي، رياضة...)."""
+        return self.cycle_category(1)
+
+    def handle_left(self) -> Dict[str, Any]:
+        """LEFT: التصنيف السابق."""
+        return self.cycle_category(-1)
+
+    def _category_line(self) -> str:
+        categories = self.categories_for()
+        category = self.current_category()
+        index = self._category_index.get(self.active_tab, 0)
+        name = getattr(category, "name", "") if category else "الكل"
+        total_rows = len(self.visible_items())
+        pos = min(self.selected_index + 1, total_rows) if total_rows else 0
+        return "%s — مجموعة %d من %d — قناة %d من %d" % (
+            name, index + 1, len(categories) + 1, pos, total_rows)
+
+    def _on_selection_changed(self) -> None:
+        _set_component_text(self, "search", self._category_line())
+        self._update_groups_column()
+        self._update_selected_line()
+
+    def _update_selected_line(self) -> None:
+        """اسم القناة المحددة + دليل البرامج الحالي/التالي + الشعار."""
+        try:
+            item = self.current_item()
+            if item is None:
+                _set_component_text(self, "selected", "")
+                return
+            _set_component_text(self, "selected", item.name)
+            self._update_info_panel(item)
+            self._preview_item(item)
+            self._fetch_epg_and_logo(item)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("MediaScreen selected line", exc)
+
+    def _update_info_panel(self, item: Any) -> None:
+        try:
+            import re as _re
+            quality = "—"
+            for badge in ("4K", "FHD", "UHD", "HD", "SD"):
+                if badge in (item.name or "").upper():
+                    quality = badge
+                    break
+            lines = [item.name,
+                     "المجموعة: %s" % (item.group or item.category_name or "—"),
+                     "الرقم: %s   الجودة: %s" % (item.number or "—", quality),
+                     "المفضلة: %s" % ("نعم" if self._is_favorite(item) else "لا")]
+            _set_component_text(self, "info", "\n".join(lines))
+        except Exception as exc:  # noqa: BLE001
+            log_exception("info panel", exc)
+
+    def _layout_video_window(self) -> None:
+        """تصغير نافذة الفيديو ووضعها في إطار أعلى اليمين."""
+        try:
+            component = self["VideoPicture"] if "VideoPicture" in self else None
+            instance = getattr(component, "instance", None)
+            if instance is not None:
+                from enigma import ePoint, eSize
+                instance.move(ePoint(1250, 178))
+                instance.resize(eSize(620, 350))
+                instance.setZPosition(2)
+                instance.show()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("video window layout", exc)
+
+    def _preview_item(self, item: Any) -> None:
+        """معاينة حية في نافذة Pig بعد وقوف قصير على القناة."""
+        if item is None or not item.stream_url:
+            return
+        try:
+            from ..app_settings import load_settings as _ls
+        except ImportError:
+            from app_settings import load_settings as _ls  # type: ignore
+        if not _ls(self.data_dir).get("preview", False):
+            return
+        if getattr(self, "_preview_url", None) == item.stream_url:
+            return
+        self._preview_url = item.stream_url
+        url, name = item.stream_url, item.name
+
+        def wait() -> Any:
+            import time as _time
+            _time.sleep(0.8)
+            return url
+
+        def on_done(result: Any, exc: Any) -> None:
+            if exc is not None or result != getattr(self, "_preview_url", None):
+                return
+            try:
+                import enigma  # noqa: F401
+            except Exception:
+                return
+            try:
+                from ..player.stream_url import enigma_service_reference
+            except ImportError:
+                from player.stream_url import enigma_service_reference  # type: ignore
+            try:
+                ref = enigma_service_reference(url, name=name)
+                nav = getattr(getattr(self, "session", None), "nav", None)
+                if nav is not None and ref is not None:
+                    if getattr(self, "_previous_service_ref", None) is None:
+                        self._previous_service_ref = nav.getCurrentlyPlayingServiceReference()
+                    self._layout_video_window()
+                    append_log("preview", "playService %s" % name)
+                    nav.playService(ref)
+            except Exception as play_exc:  # noqa: BLE001
+                log_exception("preview play", play_exc)
+
+        self.run_background(wait, on_done)
+
+    def _fetch_epg_and_logo(self, item: Any) -> None:
+        cache = getattr(self, "_epg_cache", None)
+        if cache is None:
+            cache = self._epg_cache = {}
+        key = str(item.id)
+        if key in cache:
+            _set_component_text(self, "selected", cache[key])
+            return
+        stream_id = item.stream_id or item.id
+
+        def work() -> Any:
+            lines = [item.name]
+            provider = self.provider
+            if provider is None and self.media_source is not None \
+                    and not self._is_m3u():
+                try:
+                    provider = self._ensure_provider()
+                except Exception as prov_exc:  # noqa: BLE001
+                    log_exception("epg provider", prov_exc)
+            short = getattr(provider, "short_epg", None)
+            if not callable(short):
+                lines.append("دليل البرامج غير متاح لهذا المصدر")
+            if callable(short) and stream_id:
+                try:
+                    for entry in list(short(str(stream_id), 2) or [])[:2]:
+                        title = entry.get("title") or ""
+                        try:
+                            import base64 as _b64
+                            decoded = _b64.b64decode(title, validate=True).decode("utf-8")
+                            if decoded.strip():
+                                title = decoded
+                        except Exception as decode_exc:  # noqa: BLE001
+                            log_exception("epg title decode", decode_exc)
+                        start = entry.get("start") or entry.get("start_timestamp")
+                        when = ""
+                        if start:
+                            import time as _time
+                            try:
+                                when = _time.strftime(
+                                    "%H:%M", _time.localtime(int(float(start)))) + " "
+                            except Exception:
+                                when = ""
+                        if title:
+                            lines.append(when + str(title))
+                except Exception:
+                    lines.append("دليل البرامج غير متاح من هذا المصدر")
+                if len(lines) == 1:
+                    lines.append("لا دليل برامج لهذه القناة من الخادم")
+            logo_path = None
+            if item.logo and self.data_dir:
+                try:
+                    import hashlib as _hash
+                    import os as _os
+                    import urllib.request as _url
+                    folder = _os.path.join(self.data_dir, "picons")
+                    _os.makedirs(folder, exist_ok=True)
+                    logo_path = _os.path.join(
+                        folder, _hash.sha1(item.logo.encode()).hexdigest()[:16] + ".png")
+                    if not _os.path.exists(logo_path):
+                        with _url.urlopen(item.logo, timeout=8) as resp:
+                            data = resp.read(512000)
+                        with open(logo_path, "wb") as fh:
+                            fh.write(data)
+                except Exception:
+                    logo_path = None
+            return "\n".join(lines), logo_path
+
+        def on_done(result: Any, exc: Any) -> None:
+            if exc is not None or not result:
+                return
+            text, logo_path = result
+            cache[key] = text
+            current = self.current_item()
+            if current is not None and str(current.id) == key:
+                _set_component_text(self, "selected", text)
+                if logo_path:
+                    component = self["cover"] if "cover" in self else None
+                    for target in (component, getattr(component, "instance", None)):
+                        setter = getattr(target, "setPixmapFromFile", None)
+                        if callable(setter):
+                            try:
+                                setter(logo_path)
+                                break
+                            except Exception as logo_exc:  # noqa: BLE001
+                                log_exception("logo display", logo_exc)
+
+        self.run_background(work, on_done)
+
+    def _record_recent(self, item: Any) -> None:
+        if not self.data_dir:
+            return
+        try:
+            import json as _json
+            import os as _os
+            path = _os.path.join(self.data_dir, "recent.json")
+            recent = []
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    recent = _json.load(fh)
+            except Exception:
+                recent = []
+            entry = {"id": item.id, "name": item.name,
+                      "kind": item.kind.value, "stream_url": item.stream_url,
+                      "logo": item.logo, "group": item.group}
+            recent = [r for r in recent if r.get("name") != item.name]
+            recent.insert(0, entry)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                _json.dump(recent[:50], fh, ensure_ascii=False)
+            _os.chmod(tmp, 0o600)
+            _os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            log_exception("record recent", exc)
+
+    def _update_groups_column(self) -> None:
+        """عمود المجموعات بجانب القنوات؛ نافذة تنزلق مع المجموعة المحددة."""
+        try:
+            categories = self.categories_for()
+            current = self._category_index.get(self.active_tab, 0)
+            total = len(self._static_tab_items(self.active_tab)) \
+                if self._is_m3u() else len(self.visible_items())
+            names = ["الكل (%d)" % total] + \
+                [str(getattr(c, "name", c)) for c in categories]
+            try:
+                from ..app_settings import load_settings as _ls_groups
+            except ImportError:
+                from app_settings import load_settings as _ls_groups  # type: ignore
+            page = max(4, int(_ls_groups(self.data_dir).get(
+                "rows_groups", 8) or 8))
+            start = max(0, min(current - page // 2, len(names) - page))
+            lines = []
+            for index in range(start, min(start + page, len(names))):
+                marker = ">>" if current == index else "  "
+                lines.append("%s %s" % (marker, names[index][:30]))
+            _set_component_text(self, "groups", "\n".join(lines))
+        except Exception as exc:  # noqa: BLE001
+            log_exception("groups column", exc)
+
+    def key_8(self) -> Any:
+        """8: بحث بالاسم داخل القنوات بلوحة مفاتيحنا."""
+        try:
+            from .keyboard_screen import KeyboardScreen
+        except ImportError:  # pragma: no cover
+            from ui.keyboard_screen import KeyboardScreen  # type: ignore
+        def done(text: Any) -> None:
+            self.set_filter(str(text or ""))
+            self.status = "بحث: %s (%d)" % (self.filter_text,
+                                            len(self.visible_items()))
+            self.refresh()
+        if self._session_can_open():
+            return self._session_open(KeyboardScreen, title="بحث بالاسم",
+                                      text=self.filter_text, on_done=done)
+        return KeyboardScreen(session=None, title="بحث بالاسم",
+                              text=self.filter_text, on_done=done)
+
+    def key_9(self) -> Any:
+        """9/ضغط مطوّل: قائمة إجراءات القناة/الفيلم المحدد."""
+        item = self.current_item()
+        if item is None:
+            return self.model
+        try:
+            from .context_menu import ContextMenuScreen
+        except ImportError:  # pragma: no cover
+            from ui.context_menu import ContextMenuScreen  # type: ignore
+        try:
+            from ..local_edits import load_edits as _load_edits
+        except ImportError:
+            from local_edits import load_edits as _load_edits  # type: ignore
+        _startup = _load_edits(self.data_dir).get("startup_channel") or {}
+        _is_startup = str(_startup.get("id")) == str(item.id)
+        actions = [("play", "تشغيل"),
+                   ("startup", "إزالة قناة البداية" if _is_startup else "قناة بداية التشغيل"),
+                   ("favorite", "مفضلة"),
+                   ("rename", "إعادة تسمية"), ("info", "معلومات"),
+                   ("hide", "إخفاء من القائمة")]
+        if self._session_can_open():
+            return self._session_open(
+                ContextMenuScreen, title=item.name, actions=actions, data_dir=self.data_dir,
+                on_choice=lambda c: self._context_action(item, c))
+        return ContextMenuScreen(session=None, title=item.name,
+                                 actions=actions,
+                                 on_choice=lambda c: self._context_action(item, c))
+
+    def _context_action(self, item: Any, choice: str) -> Any:
+        try:
+            from ..local_edits import save_edit
+        except ImportError:
+            from local_edits import save_edit  # type: ignore
+        if choice == "play":
+            return self.play_item(item)
+        if choice == "startup":
+            try:
+                from ..local_edits import load_edits as _le
+            except ImportError:
+                from local_edits import load_edits as _le  # type: ignore
+            current = _le(self.data_dir).get("startup_channel") or {}
+            if str(current.get("id")) == str(item.id):
+                save_edit(self.data_dir, "startup_channel", id=None, name=None,
+                          stream_url=None)
+                self.status = "أُزيلت قناة البداية"
+            else:
+                save_edit(self.data_dir, "startup_channel",
+                          name=item.name, stream_url=item.stream_url,
+                          source_id=item.source_id, id=item.id)
+                self.status = "قناة بداية التشغيل: %s" % item.name
+            self.refresh()
+            return self.model
+        if choice == "favorite":
+            return self.toggle_item_favorite(item)
+        if choice == "info":
+            return self.key_info()
+        if choice == "hide":
+            save_edit(self.data_dir, "item|%s|%s" % (item.source_id, item.id),
+                      hidden=True)
+            self._invalidate_items_cache()
+            self.refresh()
+            return self.model
+        if choice == "rename":
+            def done(name: Any) -> None:
+                if name:
+                    save_edit(self.data_dir,
+                              "item|%s|%s" % (item.source_id, item.id),
+                              name=str(name))
+                    item.name = str(name)
+                    self._invalidate_items_cache()
+                self.refresh()
+            try:
+                from .keyboard_screen import KeyboardScreen as VirtualKeyBoard
+                if self._session_can_open():
+                    return self._session_open(VirtualKeyBoard, title="إعادة تسمية", text=item.name, on_done=done)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("VirtualKeyBoard rename item", exc)
+            self.status = "لوحة المفاتيح غير متاحة على هذه الصورة"
+            self.refresh()
+        return self.model
+
+    def key_1(self) -> Any:
+        """1: تفضيل القناة/العنصر الحالي."""
+        current = self.current_item()
+        if current is None:
+            self.status = "لا عنصر محدد"
+            self.refresh()
+            return self.model
+        return self.toggle_item_favorite(current)
+
+    def key_7(self) -> Any:
+        """7: إظهار المفضلة."""
+        try:
+            from ..providers.media import MediaItem, MediaKind
+        except ImportError:
+            from providers.media import MediaItem, MediaKind  # type: ignore
+        favorites = self.storage.list_favorites() if self.storage else []
+        items = [MediaItem(id=str(f.id or f.name), name=f.name,
+                           kind=MediaKind.LIVE, stream_url=f.url,
+                           group=f.source_name)
+                 for f in favorites if f.kind != "portal"]
+        if not items:
+            self.status = "لا مفضلة بعد — اضغط 1 على قناة لإضافتها"
+            self.refresh()
+            return self.model
+        self.set_items_source(items)
+        self.status = "المفضلة"
+        self.refresh()
+        return self.model
+
+    def key_5(self) -> Any:
+        """5: معلومات القناة."""
+        return self.key_info()
+
+    def key_6(self, confirmed: bool = False) -> Any:
+        """6: مسح السجل فقط."""
+        if not confirmed and self.session is not None and hasattr(
+                self.session, "openWithCallback"):
+            try:
+                from Screens.ChoiceBox import ChoiceBox  # type: ignore
+                self.session.openWithCallback(
+                    lambda a: self.key_6(confirmed=True)
+                    if a and a[1] == "yes" else None,
+                    ChoiceBox, title="مسح سجل المشاهدة؟",
+                    list=[("نعم، امسح السجل", "yes"), ("إلغاء", "no")])
+                return self.model
+            except Exception as exc:  # noqa: BLE001
+                log_exception("clear recent confirm", exc)
+        try:
+            import os as _os
+            with open(_os.path.join(self.data_dir, "recent.json"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("[]")
+        except Exception as exc:  # noqa: BLE001
+            log_exception("clear recent", exc)
+        self.status = "مُسح السجل"
+        self.refresh()
+        return self.model
+
+    def key_2(self) -> Any:
+        """2: آخر ما شاهدت من هذا المصدر."""
+        try:
+            from ..providers.media import MediaItem, MediaKind
+        except ImportError:
+            from providers.media import MediaItem, MediaKind  # type: ignore
+        recent = []
+        if self.data_dir:
+            try:
+                import json as _json
+                import os as _os
+                with open(_os.path.join(self.data_dir, "recent.json"),
+                          encoding="utf-8") as fh:
+                    recent = _json.load(fh)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("MediaScreen.key_2 recent", exc)
+                recent = []
+        items = [MediaItem(id=str(r.get("id") or r.get("name")),
+                           name=r.get("name") or "",
+                           kind=MediaKind.from_value(r.get("kind") or "live"),
+                           stream_url=r.get("stream_url"),
+                           logo=r.get("logo"), group=r.get("group"))
+                 for r in recent]
+        if not items:
+            self.status = "لا مشاهدات سابقة بعد"
+            self.refresh()
+            return self.model
+        self.set_items_source(items)
+        self.status = "آخر ما شاهدت"
+        self.refresh()
+        return self.model
+
+    def key_3(self) -> Any:
+        """3: تدوير الترتيب اسم/رقم/تقييم."""
+        order = ["name", "number", "rating"]
+        index = (order.index(self.sort_by) + 1) % len(order) \
+            if self.sort_by in order else 0
+        self.set_sort(order[index])
+        self.status = "الترتيب: %s" % {"name": "الاسم", "number": "الرقم",
+                                        "rating": "التقييم"}[order[index]]
+        self.refresh()
         return self.model
 
     # ------------------------------------------------------------------
@@ -386,6 +970,29 @@ class MediaScreen(SafeScreen):
                 items = [i for i in items
                          if (i.group or i.category_name or "") == name
                          or str(i.category_id or "") == str(getattr(category, "id", ""))]
+        try:
+            from ..local_edits import load_edits
+        except ImportError:
+            from local_edits import load_edits  # type: ignore
+        edits = load_edits(self.data_dir)
+        kept = []
+        for i in items:
+            edit = edits.get("item|%s|%s" % (i.source_id, i.id)) or {}
+            if edit.get("hidden"):
+                continue
+            try:
+                from ..app_settings import load_settings as _ls2
+            except ImportError:
+                from app_settings import load_settings as _ls2  # type: ignore
+            if not _ls2(self.data_dir).get("adult", False):
+                group = (i.group or i.category_name or "").lower()
+                if any(mark in group for mark in
+                       ("adult", "xxx", "+18", "18+", "porn", "كبار")):
+                    continue
+            if edit.get("name"):
+                i.name = edit["name"]
+            kept.append(i)
+        items = kept
         if self.filter_text:
             needle = self.filter_text.lower()
             items = [i for i in items if needle in (i.name or "").lower()]
@@ -448,7 +1055,7 @@ class MediaScreen(SafeScreen):
         key = key_for_media_item(item)
         resume = self.resume_manager.get(key) if self.resume_manager else None
         return {
-            "name": item.name, "kind": item.kind.value, "id": item.id, "logo": item.logo,
+            "name": _clean_channel_name(item.name), "kind": item.kind.value, "id": item.id, "logo": item.logo,
             "group": item.group or item.category_name, "rating": item.rating, "year": item.year,
             "number": item.number,
             # لا رابط كامل في العرض/النموذج: منقّح + تسمية مضيف آمنة فقط
@@ -476,9 +1083,9 @@ class MediaScreen(SafeScreen):
         if self._episodes_series is not None:
             tabs_text = "حلقات: %s" % self._episodes_series.name
         _set_component_text(self, "tabs", tabs_text)
-        category = self.current_category()
-        _set_component_text(self, "search", "التصنيف: %s" % (
-            getattr(category, "name", "") if category else "الكل"))
+        _set_component_text(self, "search", self._category_line())
+        self._update_groups_column()
+        self._update_selected_line()
         status = self.error or self.status or self.last_message
         _set_component_text(self, "status", status)
         return self.model
@@ -554,6 +1161,8 @@ class MediaScreen(SafeScreen):
 
     def key_ok(self) -> Any:
         """OK: مسلسل → حلقاته؛ عنصر قابل للتشغيل → حلّ الرابط ثم تشغيل."""
+        if getattr(self, "_shortcut_focus", None) is not None:
+            return self._shortcut_activate()
         try:
             if self.is_closed or self._playback_pending or self._player_active or self._fallback_playing:
                 return self.last_playback
@@ -645,6 +1254,7 @@ class MediaScreen(SafeScreen):
             return self.last_playback
         self._playback_pending = True
         self._playing_item = item
+        self._record_recent(item)
         # قائمة التشغيل كما هي ظاهرة الآن، وفهرس العنصر فيها، حتى
         # يتنقّل المشغّل (up/down/CH) داخلها لا في قنوات الجهاز.
         self._playlist_snapshot = list(self.visible_items())
@@ -1021,6 +1631,10 @@ class MediaScreen(SafeScreen):
     # ------------------------------------------------------------------
     def key_cancel(self) -> Any:
         """EXIT: إيقاف سقوط التشغيل، أو رجوع من الحلقات، ثم إغلاق نظيف."""
+        if getattr(self, "_shortcut_focus", None) is not None:
+            self._shortcut_focus = None
+            self._update_shortcut_focus()
+            return self.model
         if self._fallback_playing:
             self._stop_fallback_playback()
             return self.model
@@ -1035,17 +1649,23 @@ class MediaScreen(SafeScreen):
         return super().key_cancel()
 
     def key_red(self) -> Any:
-        """RED: مفضلة العنصر الحالي (إضافة/إزالة مع رسالة)."""
+        """RED: تعديل (قائمة 9 نفسها؛ المفضلة على اختصار 1)."""
+        return self.key_9()
+
+    def key_4(self) -> Any:
+        """4: صفحة المساعدة مباشرة."""
         try:
-            current = self.current_item()
-            if current is None:
-                self.show_message("المفضلة", "لا عنصر محدد")
-                self.refresh()
-                return False
-            return self.toggle_item_favorite(current)
+            try:
+                from .help_screen import HelpScreen
+            except ImportError:
+                from help_screen import HelpScreen  # type: ignore
+            if self.session is not None and hasattr(self.session, "open"):
+                self.session.open(HelpScreen)
+                return self.model
+            return HelpScreen(session=self.session)
         except Exception as exc:  # noqa: BLE001
-            log_exception("MediaScreen.key_red", exc, show_message=True, session=getattr(self, "session", None))
-            return False
+            log_exception("MediaScreen.key_4", exc)
+            return self.model
 
     def key_green(self) -> Any:
         """GREEN: تدوير التبويب Live → Movies → Series (تحميل كسول)."""
@@ -1087,17 +1707,17 @@ class MediaScreen(SafeScreen):
         try:
             if self._session_can_open():
                 try:
-                    from .about_screen import AboutScreen
+                    from .settings_screen import SettingsScreen
                 except ImportError:  # pragma: no cover
-                    from ui.about_screen import AboutScreen  # type: ignore
-                return self._session_open(AboutScreen)
+                    from ui.settings_screen import SettingsScreen  # type: ignore
+                return self._session_open(SettingsScreen, data_dir=self.data_dir)
             return self.refresh()
         except Exception as exc:  # noqa: BLE001
             log_exception("MediaScreen.key_menu", exc, show_message=True, session=getattr(self, "session", None))
             return None
 
     def key_info(self) -> Any:
-        """INFO: تفاصيل منقّحة (تسمية مضيف آمنة فقط، لا رابط كامل)."""
+        """INFO: معلومات القناة ورابطها على شاشة المستخدم نفسه."""
         try:
             current = self.current_item()
             if current is None:
@@ -1113,13 +1733,15 @@ class MediaScreen(SafeScreen):
                     lines.append("التقييم: %s" % current.rating)
                 if current.season is not None or current.episode is not None:
                     lines.append("الموسم: %s  الحلقة: %s" % (current.season, current.episode))
-                label = safe_url_label(current.stream_url) or safe_url_label(
-                    getattr(self.media_source, "url", ""))
-                if label:
-                    lines.append("الخادم: %s" % label)
+                if getattr(current, "number", None):
+                    lines.append("الرقم: %s" % current.number)
+                link = current.stream_url or getattr(
+                    current, "cmd", None) or ""
+                if link:
+                    lines.append("الرابط: %s" % link)
                 if current.description:
-                    lines.append(redact_text(current.description))
-                text = redact_text("\n".join(lines))
+                    lines.append(current.description)
+                text = "\n".join(lines)
             self.last_info = text
             self.show_message("تفاصيل", text)
             self.refresh()
@@ -1163,6 +1785,24 @@ def _m3u_items_for_source(source: Any) -> List[MediaItem]:
     url = getattr(source, "url", "") or ""
     if not url:
         raise ValueError("مصدر M3U بلا رابط")
+    if url.startswith("file://") or url.startswith("/"):
+        # MediaItem مستورد أصلاً أعلى الملف من providers.media.
+        # لا تستورده من models: ذلك يفشل على Enigma2 ويسقط إلى
+        # `from m3u_parser import ...` الذي لا يعمل إلا في الاختبارات.
+        try:
+            from ..m3u_parser import parse_m3u_file
+        except ImportError:  # pragma: no cover
+            from m3u_parser import parse_m3u_file  # type: ignore
+        playlist = parse_m3u_file(url[7:] if url.startswith("file://") else url)
+        return [MediaItem(id=str(i), name=e.name, kind=MediaKind.LIVE,
+                          stream_url=e.url,
+                          group=getattr(e, "group", "") or "",
+                          category_name=getattr(e, "group", "") or "",
+                          logo=getattr(e, "logo", "") or "",
+                          tvg_id=getattr(e, "tvg_id", None),
+                          number=getattr(e, "channel_number", None),
+                          headers=dict(getattr(e, "headers", {}) or {}))
+                for i, e in enumerate(getattr(playlist, "entries", []) or [])]
     extra = getattr(source, "extra", None) or {}
     cache_path = extra.get("cache_path") if isinstance(extra, dict) else None
     updater = M3UAutoUpdater(source_url=url, cache_path=cache_path)

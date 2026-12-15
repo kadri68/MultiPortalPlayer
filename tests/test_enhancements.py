@@ -280,5 +280,94 @@ class TestGitHubActions(unittest.TestCase):
         self.assertIn("release", content.lower())
 
 
+class TestDefaultsAndPlayers(unittest.TestCase):
+    def test_new_defaults_font40_no_preview_adult_hidden(self):
+        from MultiPortalPlayer.app_settings import DEFAULTS, load_settings
+        self.assertEqual(DEFAULTS["font_size"], 40)
+        self.assertFalse(DEFAULTS["preview"])
+        self.assertFalse(DEFAULTS["adult"])
+        with tempfile.TemporaryDirectory() as d:
+            settings = load_settings(d)
+            self.assertEqual(settings["font_size"], 40)
+            self.assertFalse(settings["preview"])
+            self.assertFalse(settings["adult"])
+
+    def test_settings_player_names_and_restore_defaults(self):
+        from MultiPortalPlayer.app_settings import save_settings
+        from MultiPortalPlayer.ui.settings_screen import SettingsScreen
+        with tempfile.TemporaryDirectory() as d:
+            save_settings(d, {"font_size": 30, "preview": True,
+                              "adult": True, "player": "system"})
+            screen = SettingsScreen(session=None, data_dir=d)
+            names = [row["name"] for row in screen._rows()]
+            self.assertTrue(any("ServiceMP3 (4097)" in n for n in names))
+            keys = [row["key"] for row in screen._rows()]
+            screen._selected_index = keys.index("defaults")
+            screen._change(1)
+            self.assertEqual(screen.settings["font_size"], 40)
+            self.assertFalse(screen.settings["preview"])
+            self.assertFalse(screen.settings["adult"])
+
+
+class TestPerPageRows(unittest.TestCase):
+    def test_row_defaults_per_page(self):
+        from MultiPortalPlayer.app_settings import DEFAULTS, load_settings
+        self.assertEqual(DEFAULTS["rows_accounts"], 8)
+        self.assertEqual(DEFAULTS["rows_channels"], 8)
+        self.assertEqual(DEFAULTS["rows_groups"], 8)
+        self.assertEqual(DEFAULTS["rows_settings"], 12)
+        with tempfile.TemporaryDirectory() as d:
+            settings = load_settings(d)
+            self.assertEqual(settings["rows_settings"], 12)
+
+    def test_settings_rows_adjustable_and_shortcut_row_in_skins(self):
+        from MultiPortalPlayer.ui.settings_screen import SettingsScreen
+        with tempfile.TemporaryDirectory() as d:
+            screen = SettingsScreen(session=None, data_dir=d)
+            keys = [row["key"] for row in screen._rows()]
+            for key in ("rows_accounts", "rows_channels", "rows_groups",
+                        "rows_settings"):
+                self.assertIn(key, keys)
+            screen._selected_index = keys.index("rows_accounts")
+            screen._change(1)
+            self.assertEqual(screen.settings["rows_accounts"], 9)
+        for skin in ("portal_fhd.xml", "media_fhd.xml"):
+            with open(os.path.join(PROJECT_ROOT, "skin_fhd", skin),
+                      encoding="utf-8") as fh:
+                xml = fh.read()
+            for label in ("تفضيل", "المفضلة", "السجل", "مسح", "بحث", "معلومات", "مساعدة", "تحديث"):
+                self.assertIn(label, xml, skin)
+
+
+class TestShortcutFocusAndLabels(unittest.TestCase):
+    def test_down_past_last_row_focuses_shortcuts(self):
+        from MultiPortalPlayer.providers.media import MediaItem, MediaKind
+        from MultiPortalPlayer.ui.media_screen import MediaScreen
+        items = [MediaItem(id=str(i), name="ch%d" % i, kind=MediaKind.LIVE,
+                           source_id="s", stream_url="http://x/%d" % i)
+                 for i in range(3)]
+        scr = MediaScreen(session=None, items=items)
+        scr.refresh()
+        scr.select_index(2)
+        scr.key_down()
+        self.assertEqual(scr._shortcut_focus, 0)
+        scr.key_right()
+        self.assertEqual(scr._shortcut_focus, 1)
+        scr.key_up()
+        self.assertIsNone(scr._shortcut_focus)
+
+    def test_new_button_labels(self):
+        for skin in ("portal_fhd.xml", "media_fhd.xml"):
+            with open(os.path.join(PROJECT_ROOT, "skin_fhd", skin),
+                      encoding="utf-8") as fh:
+                xml = fh.read()
+            self.assertIn('text="السجل"', xml, skin)
+            self.assertIn('text="تعديل"', xml, skin)
+            self.assertIn("shortcut_focus", xml, skin)
+        with open(os.path.join(PROJECT_ROOT, "skin_fhd", "portal_fhd.xml"),
+                  encoding="utf-8") as fh:
+            self.assertIn('text="فحص"', fh.read())
+
+
 if __name__ == "__main__":
     unittest.main()

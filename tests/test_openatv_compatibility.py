@@ -34,7 +34,7 @@ class TestOpenATVRegistration(unittest.TestCase):
         self.assertGreater(os.path.getsize(root_icon), 0)
 
     def test_version_bumped(self):
-        self.assertEqual(plugin.__version__, "1.2.2")
+        self.assertEqual(plugin.__version__, "2.8.0")
 
 
 class TestSkinOpenATV(unittest.TestCase):
@@ -55,7 +55,9 @@ class TestSkinOpenATV(unittest.TestCase):
         self.assertTrue(cleaned.startswith("<!--") or cleaned.startswith("<screen"))
 
     def test_item_text_for_menu_list(self):
-        self.assertEqual(_item_text({"name": "قناة", "type": "Live", "url": "http://x"}), "قناة - Live - http://x")
+        # مظهر 1.3.0: اسم نظيف بلا رابط
+        self.assertEqual(_item_text({"name": "قناة", "type": "Live", "url": "http://x"}), "قناة")
+        self.assertEqual(_item_text({"name": "مصدر", "type": "Xtream", "url": "http://x"}), "مصدر   [Xtream]")
         self.assertEqual(_item_text("plain"), "plain")
 
 

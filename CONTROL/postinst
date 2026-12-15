@@ -1,0 +1,5 @@
+#!/bin/sh
+echo "MultiPortalPlayer installed. Restarting Enigma GUI..."
+# إعادة تشغيل الواجهة تلقائياً بعد انتهاء التنصيب
+( sleep 2; killall -9 enigma2 2>/dev/null ) >/dev/null 2>&1 &
+exit 0

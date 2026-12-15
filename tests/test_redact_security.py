@@ -392,7 +392,7 @@ class TestResumeKeys(unittest.TestCase):
 
 
 class TestBuildIpk(unittest.TestCase):
-    ROOT_FILES = ["__init__.py", "plugin.py", "redact.py", "models.py",
+    ROOT_FILES = ["__init__.py", "plugin.py", "redact.py", "app_settings.py", "i18n.py", "account_tools.py", "list_cache.py", "local_edits.py", "models.py",
                   "config_loader.py", "m3u_parser.py", "storage.py",
                   "search.py", "developer.py", "m3u_auto.py"]
 

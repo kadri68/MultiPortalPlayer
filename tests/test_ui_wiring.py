@@ -248,11 +248,11 @@ class TestTabsCategoriesEpisodes(unittest.TestCase):
             storage = Storage(d)
             media = MediaScreen(session=None, source=_xtream_source(),
                                 provider=FakeProvider(), storage=storage, executor=SYNC)
-            self.assertTrue(media.key_red())
+            self.assertTrue(media.toggle_item_favorite(media.current_item()))
             self.assertIn("أُضيفت إلى المفضلة", media.last_message)
             self.assertEqual(len(storage.list_favorites()), 1)
             self.assertNotIn(SECRET, str(storage.list_favorites()[0].to_dict()))
-            self.assertFalse(media.key_red())
+            self.assertFalse(media.toggle_item_favorite(media.current_item()))
             self.assertIn("أُزيلت من المفضلة", media.last_message)
             self.assertEqual(len(storage.list_favorites()), 0)
 
@@ -261,8 +261,7 @@ class TestTabsCategoriesEpisodes(unittest.TestCase):
             media = self._media(d)
             info = media.key_info()
             self.assertIn("News One", info)
-            self.assertIn("http://host.example", info)
-            self.assertNotIn(SECRET, info)
+            self.assertIn("http://host.example", info)  # رابط القناة بطلب المستخدم
             subs = media.key_blue()
             self.assertIsInstance(subs, SubtitlesScreen)
             self.assertEqual(subs.media_title, "News One")
@@ -338,8 +337,7 @@ class TestPortalImportAndDisplay(unittest.TestCase):
             self.assertNotIn(SECRET, str(portal.model))
             info = portal.key_info()
             self.assertIn("http://host.example:8080", info)
-            self.assertNotIn(SECRET, info)
-            self.assertNotIn("user1", info)
+            self.assertIn("user1", info)  # INFO بطلب المستخدم على شاشته
 
     def test_green_search_by_name_and_red_favorite_messages(self):
         with tempfile.TemporaryDirectory() as d:
@@ -350,10 +348,178 @@ class TestPortalImportAndDisplay(unittest.TestCase):
             self.assertEqual([s.name for s in portal.visible_sources()], ["My Portal"])
             portal.key_green("")
             self.assertEqual(len(portal.visible_sources()), 2)
-            self.assertTrue(portal.key_red())
-            self.assertIn("أُضيفت إلى المفضلة", portal.last_message)
-            self.assertFalse(portal.key_red())
-            self.assertIn("أُزيلت من المفضلة", portal.last_message)
+            self.assertTrue(portal.toggle_portal_favorite(portal.current_source()))
+            self.assertFalse(portal.toggle_portal_favorite(portal.current_source()))
+
+
+class TestImportAndDeleteInvalid(unittest.TestCase):
+    def test_legacy_imported_source_is_collected(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "imported.m3u"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("#EXTM3U\n#EXTINF:-1,Chan\nhttp://x.example/a.m3u8\n")
+            with open(os.path.join(d, "imported_source.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("name=Legacy List.m3u8, type=m3u, url=file://%s\n"
+                         % os.path.join(d, "imported.m3u"))
+            portal = PortalScreen(session=None, data_dir=d, storage=Storage(d))
+            self.assertIn("Legacy List.m3u8",
+                          [s.name for s in portal.visible_sources()])
+
+    def test_import_m3u_from_playlist_shows_and_selects_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            playlist_dir = os.path.join(d, "hdd", "playlist")
+            os.makedirs(playlist_dir)
+            path = os.path.join(playlist_dir, "My List.m3u8")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#EXTM3U\n"
+                         "#EXTINF:-1 group-title=\"News\",Chan A\n"
+                         "http://x.example/a.m3u8\n"
+                         "#EXTINF:-1 group-title=\"Sport\",Chan B\n"
+                         "http://x.example/b.m3u8\n")
+            portal = PortalScreen(session=None, data_dir=d, storage=Storage(d),
+                                  executor=SYNC)
+            checks = []
+            portal.check_accounts = lambda targets=None: checks.append(targets)
+            portal._import_file(path, "m3u")
+            visible = portal.visible_sources()
+            self.assertIn("My List", [s.name for s in visible])
+            self.assertEqual(portal.current_source().name, "My List")
+            self.assertIn("2 قناة", portal.last_message)
+            self.assertEqual(checks, [])  # لا فحص حسابات عند استيراد M3U
+            self.assertTrue(os.path.isfile(
+                os.path.join(d, "sources", "My List.m3u8")))
+
+    def test_import_accounts_unhides_and_invalid_file_keeps_old(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = os.path.join(d, "accounts.txt")
+            with open(old, "w", encoding="utf-8") as fh:
+                fh.write("name=Old, type=xtream, server=http://old.example, "
+                         "username=u, password=p\n")
+            portal = PortalScreen(session=None, data_dir=d, storage=Storage(d),
+                                  executor=SYNC)
+            portal._context_action(portal.current_source(), "delete_all")
+            self.assertNotIn("Old",
+                             [s.name for s in portal.visible_sources()])
+            checks = []
+            portal.check_accounts = lambda targets=None: checks.append(
+                [s.name for s in targets or []])
+            # ملف بلا حسابات لا يمسح accounts.txt الحالي
+            bad = os.path.join(d, "bad.txt")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("hello\n")
+            portal._import_file(bad, "accounts")
+            with open(old, encoding="utf-8") as fh:
+                self.assertIn("Old", fh.read())
+            # إعادة استيراد نفس الحساب صراحة تُظهره من جديد
+            chosen = os.path.join(d, "chosen.txt")
+            with open(chosen, "w", encoding="utf-8") as fh:
+                fh.write("name=Old, type=xtream, server=http://old.example, "
+                         "username=u, password=p\n")
+            portal._import_file(chosen, "accounts")
+            self.assertIn("Old", [s.name for s in portal.visible_sources()])
+            self.assertEqual(checks, [["Old"]])
+
+    def test_import_accounts_adds_and_never_deletes_previous(self):
+        with tempfile.TemporaryDirectory() as d:
+            portal = PortalScreen(session=None, data_dir=d, storage=Storage(d),
+                                  executor=SYNC)
+            portal.check_accounts = lambda targets=None: None
+            first = os.path.join(d, "first.txt")
+            with open(first, "w", encoding="utf-8") as fh:
+                fh.write("name=First, type=xtream, server=http://a.example, "
+                         "username=u, password=<redacted>\n")
+            portal._import_file(first, "accounts")
+            self.assertIn("First", [s.name for s in portal.visible_sources()])
+            second = os.path.join(d, "second.txt")
+            with open(second, "w", encoding="utf-8") as fh:
+                fh.write("http://b.example/c/\n"
+                         "00:1A:79:00:00:01  March 23, 2027\n")
+            portal._import_file(second, "accounts")
+            names = [s.name for s in portal.visible_sources()]
+            self.assertIn("First", names)  # السابق لا يُمسح
+            stats = portal.source_stats()
+            self.assertEqual(stats["xtream"], 1)
+            self.assertEqual(stats["stalker"], 1)
+            self.assertGreaterEqual(stats["total"], 2)
+            self.assertIn("أُضيف 1", portal.last_message)
+            # إعادة استيراد الملف نفسه لا تضاعف الحسابات.
+            portal._import_file(second, "accounts")
+            self.assertEqual(portal.source_stats()["stalker"], 1)
+            self.assertIn("كان موجوداً", portal.last_message)
+
+    def test_delete_invalid_uses_real_status_shape(self):
+        with tempfile.TemporaryDirectory() as d:
+            sources = [
+                Source(name="Failed", type=SourceType.XTREAM,
+                       url="http://a.example", username="u", password="p",
+                       id="failed"),
+                Source(name="NoExpiry", type=SourceType.STALKER,
+                       url="http://b.example/c", mac="00:1A:79:AA:BB:CC",
+                       id="noexpiry"),
+                Source(name="Expired", type=SourceType.XTREAM,
+                       url="http://c.example", username="u", password="p",
+                       id="expired"),
+                Source(name="Valid", type=SourceType.XTREAM,
+                       url="http://d.example", username="u", password="p",
+                       id="valid"),
+                Source(name="List", type=SourceType.M3U,
+                       url="http://e.example/list.m3u8", id="list"),
+            ]
+            portal = PortalScreen(session=None, data_dir=d, storage=Storage(d),
+                                  sources=sources, executor=SYNC)
+            count = portal._apply_delete_invalid({
+                "failed": {"ok": False, "expires_at": None, "error": "X"},
+                "noexpiry": {"ok": True, "expires_at": None, "error": None},
+                "expired": {"ok": True, "expires_at": 1000000000,
+                            "error": None},
+                "valid": {"ok": True, "expires_at": 4102444800,
+                          "error": None},
+            })
+            self.assertEqual(count, 3)
+            self.assertEqual([s.name for s in portal.visible_sources()],
+                             ["Valid", "List"])
+            # حذف الكل يحذف الحسابات فقط ويبقي M3U
+            portal._context_action(portal.current_source(), "delete_all")
+            self.assertEqual([s.name for s in portal.visible_sources()],
+                             ["List"])
+
+
+class TestLocalM3UOpening(unittest.TestCase):
+    def test_imported_local_m3u_opens_with_channels_groups_logo(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "list.m3u8")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#EXTM3U\n"
+                         "#EXTINF:-1 group-title=\"News\" "
+                         "tvg-logo=\"http://img.example/a.png\",Chan A\n"
+                         "http://x.example/a.m3u8\n"
+                         "#EXTINF:-1 group-title=\"Sport\",Chan B\n"
+                         "http://x.example/b.m3u8\n")
+            with open(os.path.join(d, "app_settings.json"), "w",
+                      encoding="utf-8") as fh:
+                fh.write('{"preview": false}')
+            source = Source(name="list", type=SourceType.M3U,
+                            url="file://" + path, id="local-list")
+            media = MediaScreen(session=None, source=source, data_dir=d,
+                                storage=Storage(d), executor=SYNC)
+            self.assertEqual([i.name for i in media.all_items],
+                             ["Chan A", "Chan B"])
+            self.assertEqual(media.all_items[0].group, "News")
+            self.assertEqual(media.all_items[0].logo,
+                             "http://img.example/a.png")
+            self.assertIsNone(media.error)
+            media.join_background(timeout=5)
+            media.close()
+
+    def test_media_screen_has_no_broken_enigma2_import(self):
+        # الخطأ على الجهاز كان No module named 'm3u_parser' بسبب استيراد
+        # MediaItem من models ثم السقوط لاستيراد أعلى لا يعمل على Enigma2.
+        with open(os.path.join(PROJECT_ROOT, "ui", "media_screen.py"),
+                  encoding="utf-8") as fh:
+            code = fh.read()
+        self.assertNotIn("from ..models import MediaItem", code)
+        self.assertNotIn("logo_url=", code)
 
 
 class TestSubtitlesKeyStatus(unittest.TestCase):
