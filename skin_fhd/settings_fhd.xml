@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<screen name="SettingsScreen" position="0,0" size="1920,1080" title="Settings" backgroundColor="#10101E">
+	<eLabel position="0,0" size="1920,96" backgroundColor="#16213E" zPosition="-1" />
+	<eLabel position="0,96" size="1920,4" backgroundColor="#E94560" zPosition="-1" />
+	<widget name="title" position="50,18" size="1500,60" font="Regular;42" foregroundColor="#FFFFFF" backgroundColor="#16213E" transparent="1" valign="center" />
+	<widget name="list" position="50,130" size="1820,760" scrollbarMode="showOnDemand"
+		font="Regular;36" itemHeight="54"
+		foregroundColor="#FFFFFF" backgroundColor="#10101E" selectionForegroundColor="#FFFFFF" selectionBackgroundColor="#E94560" selectionDisabled="1" />
+	<widget name="status" position="70,905" size="1780,50" font="Regular;30" foregroundColor="#FFC857" transparent="1" valign="center" />
+	<eLabel text="▲▼ اختيار   ◀▶ تغيير   EXIT رجوع" position="50,1002" size="1820,44" font="Regular;28" foregroundColor="#A0A0B0" halign="center" valign="center" />
+</screen>

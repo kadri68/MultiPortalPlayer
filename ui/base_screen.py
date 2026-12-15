@@ -175,6 +175,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         # الداخلي (up/down بلا أثر وgetCurrentIndex يعيد 0)، فيبقى
         # المؤشر على العنصر الأول وحده القابل للدخول. لا نعتمد عليه.
         self._selected_index = 0
+        self._shortcut_focus = None  # تركيز صف الاختصارات إن فُعّل
         self.model: Dict[str, Any] = {}
         self._background_threads: List[threading.Thread] = []
         self._ui_timers: List[Any] = []
@@ -245,7 +246,80 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skin_fhd", name)
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                return fh.read()
+                xml = fh.read()
+            try:  # تطبيق السمة اللونية المختارة
+                try:
+                    from ..app_settings import apply_theme
+                    from ..storage import get_writable_data_dir
+                except ImportError:
+                    from app_settings import apply_theme  # type: ignore
+                    from storage import get_writable_data_dir  # type: ignore
+                try:
+                    from ..i18n import translate_text as _tt
+                    from ..app_settings import load_settings as _ls
+                except ImportError:
+                    from i18n import translate_text as _tt  # type: ignore
+                    from app_settings import load_settings as _ls  # type: ignore
+                xml = _tt(xml, _ls(getattr(self, "data_dir", None)
+                                   or get_writable_data_dir())["language"])
+                xml = apply_theme(xml, getattr(self, "data_dir", None)
+                                  or get_writable_data_dir())
+                try:
+                    from ..app_settings import load_settings
+                except ImportError:
+                    from app_settings import load_settings  # type: ignore
+                _settings = load_settings(getattr(self, "data_dir", None)
+                                          or get_writable_data_dir())
+                _fs = int(_settings.get("font_size", 40))
+                if _fs != 40:
+                    xml = xml.replace("Regular;36", "Regular;%d" % _fs)
+                    xml = xml.replace("Regular;38", "Regular;%d" % (_fs + 2))
+                # عدد صفوف مخصص لكل صفحة: ارتفاع الصف والخط يتأقلمان
+                # حتى تظهر الصفوف كلها ولا يُقصّ المؤشر أسفل القائمة.
+                _rows_key = {"PortalScreen": "rows_accounts",
+                             "MediaScreen": "rows_channels",
+                             "SettingsScreen": "rows_settings"}.get(
+                                 self.__class__.__name__)
+                if _rows_key:
+                    import re as _re
+                    _rows = max(4, int(_settings.get(_rows_key) or 8))
+
+                    def _fit_list(match):
+                        tag = match.group(0)
+                        size = _re.search(r'size="(\d+),(\d+)"', tag)
+                        if not size:
+                            return tag
+                        height = int(size.group(2))
+                        item_h = max(36, height // _rows)
+                        if self.__class__.__name__ == "SettingsScreen":
+                            # خط إعدادات أكبر بوضوح دون قصّ الصف
+                            font = max(24, min(_fs + 10,
+                                               int(item_h * 0.78)))
+                        else:
+                            font = max(20, min(_fs + 2,
+                                               int(item_h * 0.62)))
+                        tag = _re.sub(r'font="Regular;\d+"',
+                                      'font="Regular;%d"' % font, tag)
+                        tag = _re.sub(r'itemHeight="\d+"',
+                                      'itemHeight="%d"' % item_h, tag)
+                        return tag
+
+                    xml = _re.sub(r'<widget name="list"[^>]*>', _fit_list, xml,
+                                  count=1)
+                    if self.__class__.__name__ == "MediaScreen":
+                        _grows = max(4, int(_settings.get("rows_groups") or 8))
+                        _gfont = max(20, min(_fs, int(560 / _grows * 0.62)))
+
+                        def _fit_groups(match):
+                            return _re.sub(r'font="Regular;\d+"',
+                                           'font="Regular;%d"' % _gfont,
+                                           match.group(0))
+
+                        xml = _re.sub(r'<widget name="groups"[^>]*>',
+                                      _fit_groups, xml, count=1)
+            except Exception as theme_exc:  # noqa: BLE001
+                log_exception('apply_theme', theme_exc)
+            return xml
         except Exception as exc:  # noqa: BLE001
             log_exception("load_skin_xml:%s" % name, exc)
             return None
@@ -327,7 +401,8 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             SafeScreen._clamp_selected_index(self)
             # MenuList/eListboxPythonStringContent يتوقع قائمة tuples؛
             # تمرير strings خام قد ينهار في طبقة C++ على بعض الصور.
-            rendered = [(_item_text(item),) for item in self._list_rows]
+            rendered = SafeScreen._window_rendered(self)
+            self._marker_index = int(getattr(self, '_selected_index', 0) or 0)
             self._last_items_source = items
             self._last_rendered = rendered
             if ENIGMA2_AVAILABLE:
@@ -372,9 +447,10 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         return index
 
     def select_index(self, index: int) -> int:
-        """تعيين فهرس التحديد ومزامنة التحديد البصري معه."""
-        self._selected_index = int(index or 0)
-        self._clamp_selected_index()
+        """تعيين فهرس التحديد مع تنقل دائري: بعد الأخير يأتي الأول والعكس."""
+        rows = getattr(self, "_list_rows", []) or []
+        index = int(index or 0)
+        self._selected_index = index % len(rows) if rows else 0
         self._sync_visual_selection()
         return self._selected_index
 
@@ -383,31 +459,93 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self._selected_index = 0
         self._sync_visual_selection()
 
-    def _sync_visual_selection(self) -> None:
-        """نقل تحديد MenuList البصري لفهرسنا، بحماية كاملة."""
-        if not ENIGMA2_AVAILABLE or _screen_gone(self):
+    def _row_tuple(self, index: int, item: Any) -> Any:
+        """صف قائمة مع علامة تحديد مرسومة منا.
+
+        على جهاز المستخدم (OpenATV 8.1) تأكد بالاختبار عن بُعد أن
+        فهرسنا يتحرك (0->1 في السجل) بينما شريط تحديد MenuList لا
+        يتحرك إطلاقاً رغم moveToIndex بلا أخطاء، وألوان السكين
+        تتجاوز ألواننا. لذا نرسم العلامة داخل النص نفسه: الصف
+        المحدد يبدأ بـ ">> " وغيره بمسافتين، فتظهر الحركة دائماً.
+        """
+        marker = ">> " if index == int(getattr(self, "_selected_index", 0) or 0) else "   "
+        text = _item_text(item)
+        try:
+            from ..i18n import translate_text as _tt
+            from ..app_settings import load_settings as _ls
+        except ImportError:
+            from i18n import translate_text as _tt  # type: ignore
+            from app_settings import load_settings as _ls  # type: ignore
+        text = _tt(text, _ls(getattr(self, "data_dir", "") or "")["language"])
+        return (marker + text,)
+
+    PAGE_SIZE = 9
+
+    def _window_rendered(self):
+        """صفوف الصفحة الحالية فقط (9) حتى يبقى المحدد داخل الشاشة."""
+        rows = getattr(self, "_list_rows", []) or []
+        index = int(getattr(self, "_selected_index", 0) or 0)
+        page = SafeScreen.PAGE_SIZE
+        try:
+            try:
+                from ..app_settings import load_settings
+                from ..storage import get_writable_data_dir
+            except ImportError:
+                from app_settings import load_settings  # type: ignore
+                from storage import get_writable_data_dir  # type: ignore
+            _settings = load_settings(getattr(self, "data_dir", None)
+                                      or get_writable_data_dir())
+            _rows_key = {"PortalScreen": "rows_accounts",
+                         "MediaScreen": "rows_channels",
+                         "SettingsScreen": "rows_settings"}.get(
+                             self.__class__.__name__, "page_size")
+            page = int(_settings.get(_rows_key) or 8)
+        except Exception as page_exc:  # noqa: BLE001
+            log_exception('page_size', page_exc)
+        start = (index // page) * page if rows else 0
+        self._window_start = start
+        return [SafeScreen._row_tuple(self, i, rows[i])
+                for i in range(start, min(start + page, len(rows)))]
+
+    def _refresh_marker(self) -> None:
+        """إعادة رسم الصفحة عند تغيّر الفهرس حتى تتحرك العلامة وتصعد القائمة."""
+        rows = getattr(self, "_list_rows", []) or []
+        if not rows or getattr(self, "_marker_index", None) == int(getattr(self, '_selected_index', 0) or 0):
             return
-        self._enable_list_selection()
+        rendered = SafeScreen._window_rendered(self)
+        self._last_rendered = rendered
+        self._marker_index = int(getattr(self, '_selected_index', 0) or 0)
+        try:
+            lst = self["list"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001
+            return
+        set_list = getattr(lst, "setList", None)
+        if callable(set_list):
+            _try(set_list, rendered)
+
+    def _sync_visual_selection(self) -> None:
+        """نقل التحديد البصري لفهرسنا: علامة نصية + كل طرق MenuList."""
+        if _screen_gone(self):
+            return
+        SafeScreen._refresh_marker(self)
+        if not ENIGMA2_AVAILABLE:
+            return
+        SafeScreen._enable_list_selection(self)
         try:
             lst = self["list"]  # type: ignore[index]
         except Exception:  # noqa: BLE001 - لا قائمة في هذا السكين
             return
-        index = self.selected_index
-        for name in ("moveToIndex", "setCurrentIndex", "moveSelectionTo"):
-            fn = getattr(lst, name, None)
-            if callable(fn):
-                try:
-                    fn(index)
-                    return
-                except Exception as exc:  # noqa: BLE001 - جرّب التالي
-                    log_exception("SafeScreen sync selection %s" % name, exc)
-        instance = getattr(lst, "instance", None)
-        fn = getattr(instance, "moveSelectionTo", None) if instance is not None else None
-        if callable(fn):
-            try:
-                fn(index)
-            except Exception as exc:  # noqa: BLE001
-                log_exception("SafeScreen sync selection instance", exc)
+        index = int(getattr(self, '_selected_index', 0) or 0)
+        # جرّب كل الطرق ولا تتوقف عند أولها: على الجهاز moveToIndex
+        # موجود ولا يرمي خطأ لكنه لا يحرّك الشريط، فقد تنفع طريقة أخرى.
+        for target in (lst, getattr(lst, "instance", None)):
+            for name in ("moveToIndex", "setCurrentIndex", "moveSelectionTo"):
+                fn = getattr(target, name, None) if target is not None else None
+                if callable(fn):
+                    try:
+                        fn(index)
+                    except Exception as exc:  # noqa: BLE001
+                        log_exception("SafeScreen sync selection %s" % name, exc)
 
     def _enable_list_selection(self) -> None:
         """تفعيل تحديد MenuList صراحة؛ بدونه يظهر النص باهتاً بلا مؤشر.
@@ -427,7 +565,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             fn = getattr(target, "setSelectionEnable", None) if target is not None else None
             if callable(fn):
                 try:
-                    fn(True)
+                    fn(False)  # إخفاء الشريط الأزرق الثابت؛ >> هي المؤشر
                 except Exception as exc:  # noqa: BLE001
                     log_exception("SafeScreen setSelectionEnable", exc)
 
@@ -455,6 +593,23 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
 
     def _on_raw_key(self, key: Any, flag: Any = 0, *args: Any) -> int:
         """callback eActionMap: 1=handled يمنع وصول الضغطة للجهاز."""
+        if key == 352:  # OK: ضغط مطوّل يفتح القائمة المنسدلة
+            if flag == 0:
+                self._ok_press_at = time.monotonic()
+                return 0
+            if flag == 2 and time.monotonic() - getattr(self, "_ok_press_at", 0) > 0.7 \
+                    and not getattr(self, "_long_ok_done", False):
+                self._long_ok_done = True
+                handler = getattr(self, "key_9", None)
+                if callable(handler):
+                    try:
+                        handler()
+                    except Exception as exc:  # noqa: BLE001
+                        log_exception("long OK context menu", exc)
+                return 1
+            if flag == 1:
+                self._long_ok_done = False
+            return 0
         direction = {KEY_UP: "up", KEY_DOWN: "down",
                      KEY_LEFT: "left", KEY_RIGHT: "right"}.get(key)
         if direction is None:
@@ -476,6 +631,133 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         return 1
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # تنقّل الريموت على صف أزرار الاختصارات
+    # ------------------------------------------------------------------
+    def _has_shortcut_row(self) -> bool:
+        return self.__class__.__name__ in ("PortalScreen", "MediaScreen")
+
+    def _update_shortcut_focus(self) -> None:
+        """إطار واضح حول زر الاختصار المحدد، ويختفي بلا تركيز."""
+        if not ENIGMA2_AVAILABLE:
+            return
+        try:
+            comp = self["shortcut_focus"]  # type: ignore[index]
+        except Exception:  # noqa: BLE001 - لا مكوّن في هذا السكين
+            return
+        focus = getattr(self, "_shortcut_focus", None)
+        try:
+            instance = getattr(comp, "instance", None)
+            if focus is None:
+                for target in (instance, comp):
+                    hide = getattr(target, "hide", None) if target else None
+                    if callable(hide):
+                        hide()
+                        break
+                return
+            labels = ("1  مفضلة", "2  السجل", "3  ترتيب",
+                      "8  بحث", "4  مساعدة", "0  تحديث")
+            setter = getattr(comp, "setText", None)
+            if callable(setter):
+                setter(labels[int(focus)])
+            row = getattr(self, "_shortcut_row", 0)
+            if row == 0:
+                labels = ("1 تفضيل", "7 المفضلة", "2 السجل", "6 مسح",
+                          "8 بحث", "5 معلومات", "4 مساعدة", "0 تحديث")
+                x, y, w = 36 + int(focus) * 232, 904, 228
+            else:
+                if self.__class__.__name__ == "PortalScreen":
+                    labels = ("تعديل", "فحص", "استيراد", "ترجمة",
+                              "OK فتح", "MENU إعدادات", "EXIT خروج")
+                else:
+                    labels = ("تعديل", "تبويب", "تصنيف", "ترجمة",
+                              "OK تشغيل", "MENU إعدادات", "EXIT رجوع")
+                xs = (36, 292, 548, 804, 1060, 1316, 1592)
+                ws = (248, 248, 248, 248, 248, 268, 292)
+                x, y, w = xs[int(focus)], 972, ws[int(focus)]
+            setter = getattr(comp, "setText", None)
+            if callable(setter):
+                setter(labels[int(focus)])
+            if instance is not None:
+                from enigma import ePoint, eSize  # type: ignore
+                instance.resize(eSize(w, 64))
+                instance.move(ePoint(x, y))
+                instance.show()
+        except Exception as exc:  # noqa: BLE001
+            log_exception("shortcut focus", exc)
+
+    def _shortcut_activate(self) -> Any:
+        """OK على زر اختصار محدد: تنفيذ مفتاحه الرقمي."""
+        focus = getattr(self, "_shortcut_focus", None)
+        if focus is None:
+            return None
+        self._shortcut_focus = None
+        self._update_shortcut_focus()
+        if getattr(self, "_shortcut_row", 0) == 1:
+            names = ["key_red", "key_green", "key_yellow", "key_blue",
+                     "key_ok",
+                     "key_menu", "key_cancel"]
+            handler = getattr(self, names[int(focus)], None)
+        else:
+            handler = getattr(self, "key_%d" % (1, 7, 2, 6, 8, 5, 4, 0)[int(focus)], None)
+        if callable(handler):
+            return handler()
+        return None
+
+    def _shortcut_direction(self, direction: str) -> bool:
+        """معالجة الاتجاهات داخل صف الاختصارات؛ True إن استُهلكت."""
+        if not self._has_shortcut_row():
+            return False
+        focus = getattr(self, "_shortcut_focus", None)
+        rows = getattr(self, "_list_rows", []) or []
+        if focus is None:
+            if direction == "down" and rows:
+                # الدخول من آخر صف ظاهر على الشاشة، لا آخر القائمة كلها
+                try:
+                    from ..app_settings import load_settings
+                except ImportError:
+                    from app_settings import load_settings  # type: ignore
+                key = ("rows_accounts" if self.__class__.__name__ == "PortalScreen"
+                       else "rows_channels")
+                page = max(1, int(load_settings(
+                    getattr(self, "data_dir", None)).get(key, 8)))
+                start = (self.selected_index // page) * page
+                last_visible = min(start + page, len(rows)) - 1
+                if self.selected_index >= last_visible:
+                    self._shortcut_return_index = self.selected_index
+                    self._shortcut_row = 0
+                    self._shortcut_focus = 0
+                    self._update_shortcut_focus()
+                    return True
+            return False
+        count = 8 if getattr(self, "_shortcut_row", 0) == 0 else 7
+        if direction == "left":
+            self._shortcut_focus = (int(focus) - 1) % count
+        elif direction == "right":
+            self._shortcut_focus = (int(focus) + 1) % count
+        elif direction == "up":
+            if getattr(self, "_shortcut_row", 0) == 1:
+                self._shortcut_row = 0
+                self._shortcut_focus = min(int(focus), 7)
+            else:
+                self._shortcut_focus = None
+        elif direction == "down":
+            if getattr(self, "_shortcut_row", 0) == 0:
+                # الدخول إلى صف الأزرار الملونة
+                self._shortcut_row = 1
+                self._shortcut_focus = min(int(focus), 6)
+            else:
+                # إكمال القائمة من الصف التالي لمكان الدخول
+                self._shortcut_focus = None
+                self._shortcut_row = 0
+                rows = getattr(self, "_list_rows", []) or []
+                nxt = (getattr(self, "_shortcut_return_index", 0) + 1) % max(1, len(rows))
+                self.select_index(nxt)
+        else:
+            return False
+        self._update_shortcut_focus()
+        return True
+
     def key_ok(self) -> Any:
         """OK؛ كل شاشة يمكنها إعادة تعريفه. handler حقيقي + حماية."""
         try:
@@ -505,6 +787,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
             self._bind_raw_direction_keys()
             self._enable_list_selection()
             self._sync_visual_selection()
+            self._update_shortcut_focus()
             self._start_poll_timer()
             self.drain_ui_queue()
         return result
@@ -706,6 +989,8 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         على الأول. هنا up/down خطوة، وleft/right صفحة (10)، بلا التفاف.
         """
         try:
+            if self._shortcut_direction(direction):
+                return self.selected_index
             before = self.selected_index
             handler = getattr(self, "handle_" + direction, None)
             if callable(handler):
@@ -736,6 +1021,9 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 except Exception as exc:  # noqa: BLE001 - فهرسنا هو المرجع
                     log_exception("_key_direction list %s" % direction, exc)
             result = self.select_index(self.selected_index + step)
+            _changed = getattr(self, "_on_selection_changed", None)
+            if callable(_changed):
+                _try(_changed)
             append_log("key.direction", "%s %s index %d->%d rows=%d" % (
                 self.__class__.__name__, direction, before, result, len(rows)))
             return result
@@ -1003,10 +1291,12 @@ def _install_action_map(screen: Any) -> None:
     # أفعال ListboxActions الحقيقية للتنقّل في القائمة
     actions["pageUp"] = lambda: _dispatch_key(screen, "left")
     actions["pageDown"] = lambda: _dispatch_key(screen, "right")
+    for digit in "0123456789":
+        actions[digit] = (lambda digit=digit: _dispatch_key(screen, digit))
     try:
         action_map = ActionMap(
             ["OkCancelActions", "DirectionActions", "ListboxActions",
-             "ColorActions", "MenuActions", "InfoActions"],
+             "ColorActions", "MenuActions", "InfoActions", "NumberActions"],
             actions,
             # أولوية سالبة حتى لا تسرق خرائط InfoBar/العامة up/down
             # من قائمتنا؛ تُعطَّل الخريطة عند الإغلاق فلا تحجب النظام.
@@ -1036,6 +1326,21 @@ def _set_component_text(screen: Any, name: str, value: Any) -> None:
     except Exception:  # noqa: BLE001 - مكوّن غير موجود في هذا السكين
         return
     try:
+        from ..i18n import translate_text as _tt
+        from ..app_settings import load_settings as _ls
+    except ImportError:
+        try:
+            from i18n import translate_text as _tt  # type: ignore
+            from app_settings import load_settings as _ls  # type: ignore
+        except Exception as _exc:  # noqa: BLE001
+            log_exception("i18n import", _exc)
+            _tt = None
+    if _tt is not None:
+        try:
+            value = _tt(value, _ls(getattr(screen, "data_dir", "") or "")["language"])
+        except Exception as _exc:  # noqa: BLE001
+            log_exception("i18n translate", _exc)
+    try:
         setter = getattr(component, "setText", None)
         if callable(setter):
             setter(redact_text(value))
@@ -1050,7 +1355,7 @@ def _set_component_text(screen: Any, name: str, value: Any) -> None:
 
 
 def _item_text(item: Any) -> str:
-    """تحويل عنصر نموذج إلى سطر نصي مضمون لـ MenuList."""
+    """سطر عرض نظيف: الاسم وشارات قصيرة فقط، بلا روابط مشوّشة."""
     if item is None:
         return ""
     if isinstance(item, str):
@@ -1058,11 +1363,32 @@ def _item_text(item: Any) -> str:
     if isinstance(item, (tuple, list)):
         return " - ".join(_item_text(x) for x in item if x not in (None, ""))
     if isinstance(item, dict):
-        name = item.get("name") or item.get("title") or item.get("label") or item.get("url") or ""
-        kind = item.get("kind") or item.get("type") or item.get("source_type") or ""
-        extra = item.get("url") or item.get("category") or item.get("group") or ""
-        parts = [str(x) for x in (name, kind, extra) if x not in (None, "")]
-        return redact_text(" - ".join(parts)) if parts else redact_text(item)
+        name = str(item.get("name") or item.get("title") or item.get("label") or "")
+        kind = str(item.get("kind") or item.get("type") or item.get("source_type") or "")
+        if kind.lower() in ("live", "movie", "series", "episode"):
+            badges = []
+            if item.get("is_favorite"):
+                badges.append("★")
+            if item.get("year"):
+                badges.append("(%s)" % item["year"])
+            if item.get("rating"):
+                badges.append("★%.1f" % float(item["rating"]))
+            if item.get("can_resume") and item.get("progress_percent"):
+                badges.append("▶ %d%%" % int(item["progress_percent"]))
+            group = item.get("group") or item.get("category")
+            if group:
+                badges.append("[%s]" % group)
+            return redact_text("  ".join([name] + badges) if badges else name)
+        if kind.lower() in ("setting", "action", "info", "error", "keys"):
+            return redact_text(name)
+        if kind:
+            text = "%s   [%s]" % (name, kind)
+            if item.get("expiry"):
+                text += "   %s" % item["expiry"]
+            if item.get("is_favorite"):
+                text = "★ " + text
+            return redact_text(text)
+        return redact_text(name or item)
     return redact_text(item)
 
 

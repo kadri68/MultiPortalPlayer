@@ -22,10 +22,10 @@ except ImportError:  # pragma: no cover
     from redact import redact_text  # type: ignore
     from ui.crash_logger import append_log, log_exception, show_error_message  # type: ignore
 
-__version__ = "1.2.2"
+__version__ = "2.8.0"
 
 PACKAGE_NAME = "MultiPortalPlayer"
-DISPLAY_NAME = "MultiPortalPlayer"
+DISPLAY_NAME = "MultiPortalKadripro"
 
 # ---------------------------------------------------------------------------
 # توافق Enigma2
@@ -79,17 +79,50 @@ def _skin_path(name: str) -> str:
 # تسجيل
 # ---------------------------------------------------------------------------
 
+def _show_in_main_menu() -> bool:
+    try:
+        import json
+        import os
+        for folder in ("/etc/enigma2/MultiPortalPlayer",):
+            path = os.path.join(folder, "app_settings.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    return bool(json.load(fh).get("show_in_main_menu", True))
+    except Exception as exc:
+        append_log('main menu setting', str(exc))
+    return True
+
+
 def Plugins(**kwargs: Any) -> List[PluginDescriptor]:  # noqa: N802 (واجهة Enigma2)
     """Enigma2 يستدعي `Plugins(**kwargs)` ويتوقع قائمة `PluginDescriptor`."""
-    return [
+    descriptors = [
         PluginDescriptor(
             name=DISPLAY_NAME,
-            description="MultiPortalPlayer — Stalker/Ministra + Xtream + M3U، مفضلة، استئناف، ترجمة (SubDL)، بحث متقدم",
+            description="MultiPortalKadripro — Stalker/Ministra + Xtream + M3U، مفضلة، استئناف، ترجمة (SubDL)، بحث متقدم",
             where=[_PLUGIN_TYPE_EXTENSION, _PLUGIN_TYPE_PLUGIN],
-            icon=ICON_NAME,   # OpenATV: `plugin.png` داخل مجلد الإضافة
+            icon=ICON_NAME,
             fnc=main,
         )
     ]
+    if _show_in_main_menu():
+        try:
+            descriptors.append(PluginDescriptor(
+                name=DISPLAY_NAME,
+                description="MultiPortalKadripro",
+                where=[getattr(PluginDescriptor, "WHERE_MENU", 2)],
+                icon=ICON_NAME,
+                fnc=main_menu,
+            ))
+        except Exception as exc:
+            append_log('main menu descriptor', str(exc))
+    return descriptors
+
+def main_menu(menuid: Any = None, **kwargs: Any) -> Any:
+    """مدخل القائمة الرئيسية: WHERE_MENU يستدعي هذه الدالة بمعرف القائمة."""
+    if menuid != "mainmenu":
+        return []
+    return [(DISPLAY_NAME, main, "multiportalplayer", 1)]
+
 
 
 def main(session: Any = None, **kwargs: Any) -> Any:

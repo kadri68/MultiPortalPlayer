@@ -197,6 +197,49 @@ class TestStalker(unittest.TestCase):
             self.assertEqual(fut.result(timeout=5)[0].name, "World News")
 
 
+class TestStalkerEndpointDiscovery(unittest.TestCase):
+    def test_html_on_first_path_moves_to_next_and_caches(self):
+        import tempfile
+
+        def responder(req, raw):
+            if req["path"] == "/server/load.php":
+                return 200, b"<html><body>portal page</body></html>", {}
+            return stalker_responder(req, raw)
+
+        with tempfile.TemporaryDirectory() as d:
+            with MockHTTPServer(responder) as srv:
+                p = make_provider(srv, data_dir=d)
+                self.assertTrue(p.authenticate())
+                self.assertTrue(p.load_url.endswith("/portal.php"))
+                # تسلسل الدخول: handshake ثم get_profile ببيانات MAG
+                actions = [q.get("action") for _path, q, _h in srv.requests]
+                self.assertIn("get_profile", actions)
+                profile_q = [q for _path, q, _h in srv.requests
+                             if q.get("action") == "get_profile"][0]
+                for key in ("sn", "stb_type", "device_id", "signature",
+                            "hw_version", "image_version"):
+                    self.assertIn(key, profile_q)
+                # المسار الناجح محفوظ للمرة التالية
+                p2 = make_provider(srv, data_dir=d)
+                self.assertTrue(p2.load_url.endswith("/portal.php"))
+
+
+    def test_genres_html_after_handshake_moves_to_next_path(self):
+        def responder(req, raw):
+            if (req["path"] == "/server/load.php"
+                    and req["query"].get("action") == "get_genres"):
+                return 200, b"<html>blocked</html>", {}
+            return stalker_responder(req, raw)
+
+        with MockHTTPServer(responder) as srv:
+            p = make_provider(srv)
+            self.assertTrue(p.authenticate())
+            categories = p.live_categories()
+            self.assertEqual([c.name for c in categories],
+                             ["News", "Sports"])
+            self.assertTrue(p.load_url.endswith("/portal.php"))
+
+
 class TestStalkerHelpers(unittest.TestCase):
     def test_extract_stream_url(self):
         self.assertEqual(extract_stream_url("ffrt http://x/y "), "http://x/y")

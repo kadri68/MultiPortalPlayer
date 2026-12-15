@@ -174,5 +174,120 @@ class TestConfigFileLimit(unittest.TestCase):
         self.assertEqual(kinds, {SourceType.STALKER, SourceType.XTREAM, SourceType.M3U})
 
 
+class TestSmartStalkerExtract(unittest.TestCase):
+    def extract(self, text):
+        from MultiPortalPlayer.account_tools import smart_extract
+        return smart_extract(text)
+
+    def test_ip_host_without_scheme_same_line(self):
+        srcs, report = self.extract("185.10.20.30:8080/c 00:1A:79:AA:BB:CC")
+        self.assertEqual(len(srcs), 1)
+        self.assertIs(srcs[0].type, SourceType.STALKER)
+        self.assertEqual(srcs[0].url, "http://185.10.20.30:8080/c")
+        self.assertEqual(srcs[0].mac, "00:1A:79:AA:BB:CC")
+        self.assertEqual(report["incomplete"], 0)
+
+    def test_mac_formats_and_portal_paths(self):
+        cases = [
+            ("00-1a-79-aa-bb-cc portal.example.com:8080/stalker_portal/c/",
+             "http://portal.example.com:8080/stalker_portal/c"),
+            ("host: portal.example.net\nmac: 001a.79aa.bbcc",
+             "http://portal.example.net"),
+            ("https://p.example/server/load.php 00.1A.79.AA.BB.CC",
+             "https://p.example/server/load.php"),
+            ("البوابة: srv.example.org:8080/c\nالماك: 00 1A 79 AA BB CC",
+             "http://srv.example.org:8080/c"),
+        ]
+        for text, url in cases:
+            srcs, _report = self.extract(text)
+            self.assertEqual(len(srcs), 1, text)
+            self.assertEqual(srcs[0].url, url)
+            self.assertEqual(srcs[0].mac, "00:1A:79:AA:BB:CC")
+
+    def test_one_portal_many_macs_and_many_portals_one_mac(self):
+        srcs, _ = self.extract(
+            "http://a.example/c\n00:1A:79:00:00:01\n"
+            "001A79000002\n00:1A:79:00:00:03")
+        self.assertEqual([s.mac[-2:] for s in srcs], ["01", "02", "03"])
+        srcs, _ = self.extract(
+            "http://a.example/c\nhttp://b.example/ministra\n"
+            "MAC: 00:1A:79:AA:BB:CC")
+        self.assertEqual([s.url for s in srcs],
+                         ["http://a.example/c", "http://b.example/ministra"])
+
+    def test_pairing_by_proximity_not_global_order(self):
+        srcs, report = self.extract(
+            "http://a.example/c 00:1A:79:00:00:0A\n"
+            "http://b.example/c 00:1A:79:00:00:0B")
+        self.assertEqual([(s.url, s.mac[-2:]) for s in srcs],
+                         [("http://a.example/c", "0A"),
+                          ("http://b.example/c", "0B")])
+        self.assertEqual(report["incomplete"], 0)
+
+    def test_xtream_and_m3u_not_converted_to_stalker(self):
+        srcs, _ = self.extract(
+            "http://x.example/get.php?username=u&password=p\n"
+            "http://y.example/list.m3u8\n"
+            "z.example:8080 00:1A:79:AA:BB:CC")
+        self.assertEqual([s.type for s in srcs],
+                         [SourceType.XTREAM, SourceType.STALKER])
+
+    def test_web_page_sections_with_dates_and_blank_lines(self):
+        # بنية صفحات Stalker: بوابة عنوان قسم، ثم MAC + تاريخ مفصولة
+        # بأسطر فارغة، ثم بوابة جديدة، مع ضجيج صفحة حولها.
+        srcs, report = self.extract(
+            "Privacy policy Contact Us\n"
+            "Smart STB Emu pro 13 - 12 - 2026\n\n"
+            " http://portal-a.example:80/c/\n"
+            "00:1A:79:00:00:01  March 23, 2027\n\n"
+            "00:1A:79:00:00:02  June 6, 2027\n\n"
+            "http://portal-b.example:8080/c/\n\n"
+            "00:1A:79:00:00:03  December 28, 2026\n\n"
+            "http://portal-c.example/stalker_portal/c/\n\n"
+            "00:1A:79:00:00:04\n\n"
+            "facebook twitter\nJanuary31 February28\n")
+        self.assertEqual(
+            [(s.url, s.mac[-2:]) for s in srcs],
+            [("http://portal-a.example:80/c", "01"),
+             ("http://portal-a.example:80/c", "02"),
+             ("http://portal-b.example:8080/c", "03"),
+             ("http://portal-c.example/stalker_portal/c", "04")])
+        self.assertEqual(report["incomplete"], 0)
+        # التاريخ بجانب MAC محفوظ كتاريخ صلاحية معروف.
+        self.assertTrue(srcs[0].extra.get("expiry_hint"))
+        self.assertFalse(srcs[3].extra.get("expiry_hint"))
+
+    def test_stalker_expiry_found_nested_in_profile(self):
+        from MultiPortalPlayer.account_tools import (
+            find_expiry, parse_expiry_value)
+        profile = {"js": {"profile": {"tariff": {
+            "end_date": "2027-10-22"}}}}
+        self.assertIsNotNone(find_expiry(profile))
+        self.assertEqual(parse_expiry_value(1792627200000), 1792627200)
+        self.assertIsNotNone(parse_expiry_value("22.10.2027"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_code_lines_are_not_imported_as_sources():
+    from config_loader import parse_source_line
+    assert parse_source_line('print(f"Created: {out}") | stalker | http://x.example | 00:1A:79:00:00:01') is None
+    assert parse_source_line('import os') is None
+
+
+def test_smart_extract_messy_text():
+    from account_tools import smart_extract, expiry_label
+    text = """
+    مرحبا هذه حساباتي
+    http://srv1.example:8080/get.php?username=u1&password=p1&type=m3u
+    وكررته http://srv1.example:8080/get.php?username=u1&password=p1
+    البوابة http://portal.example:8080/c/ والماك 00:1A:79:11:22:33
+    ماك وحيد 00:1A:79:44:55:66 بلا بوابة
+    """
+    sources, report = smart_extract(text)
+    assert report["xtream"] == 1 and report["stalker"] == 1
+    assert report["duplicates"] == 1 and report["incomplete"] >= 1
+    assert "باقي" in expiry_label(2000000000, now=1900000000)
+    assert "منتهي" in expiry_label(1000000000, now=1900000000)

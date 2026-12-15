@@ -65,7 +65,7 @@ class TestPortalScreen(unittest.TestCase):
         srcs = [Source(name="P", type=SourceType.STALKER, url="http://x", mac="00:1A:79:AA:BB:CC", id="s1"),
                 Source(name="M", type=SourceType.M3U, url="http://x.m3u", id="s2")]
         scr = PortalScreen(session=None, sources=srcs)
-        self.assertEqual(scr.title_text, "MultiPortalPlayer")
+        self.assertEqual(scr.title_text, "MultiPortalKadripro")
         model = scr.model
         self.assertEqual(model["source_count"], 2)
         self.assertEqual(len(model["sources"]), 2)
@@ -121,7 +121,7 @@ class TestMediaScreen(unittest.TestCase):
             self.assertEqual(scr.active_tab, "live")
             scr.key_yellow()  # مجموعة News محلياً
             self.assertEqual(scr.model["category"]["name"], "News")
-            self.assertTrue(scr.key_red())
+            self.assertTrue(scr.toggle_item_favorite(scr.current_item()))
             self.assertIn("أُضيفت إلى المفضلة", scr.last_message)
             self.assertIn("World News", scr.key_info())
             self.assertFalse(scr.model["loading"])
@@ -201,8 +201,8 @@ class TestMenuListWithoutInvalidate(unittest.TestCase):
         self.assertEqual(len(menu_list.received), 2)
         # MenuList يتوقع tuples لا strings خام (حماية طبقة C++)
         self.assertIsInstance(menu_list.received[0], tuple)
-        self.assertIn("قناة", menu_list.received[0][0])
-        self.assertEqual(menu_list.received[1], ("plain",))
+        self.assertIn("channel", menu_list.received[0][0])
+        self.assertEqual(menu_list.received[1], ("   plain",))
         self.assertFalse(hasattr(menu_list, "invalidate"))
 
 
@@ -317,7 +317,7 @@ class TestRealSessionNavigation(unittest.TestCase):
         scr = PortalScreen(session=None, sources=[Source(name="M", type=SourceType.M3U, url="http://x", id="m")])
         session = FakeSession(); scr.session = session
         scr.key_menu()
-        self.assertIn("AboutScreen", [x[0] for x in session.opened])
+        self.assertIn("SettingsScreen", [x[0] for x in session.opened])
 
     def test_key_cancel_does_not_double_close(self):
         scr = PortalScreen(session=None, sources=[])
@@ -354,7 +354,7 @@ class TestEnigma2ActionCoverage(unittest.TestCase):
             base_screen.ENIGMA2_AVAILABLE = old_enigma
         opened_names = [name for name, kwargs in session.opened]
         self.assertIn("MediaScreen", opened_names)
-        self.assertIn("AboutScreen", opened_names)
+        self.assertIn("SettingsScreen", opened_names)
         # MessageBox dialogs are verified separately with `Screens.MessageBox` stubs; no fake requirement here.
 
 
@@ -366,3 +366,51 @@ class TestMediaCancelOnce(unittest.TestCase):
         scr.key_cancel()
         scr.key_cancel()   # `_closing` guard prevents duplicate close
         self.assertEqual(calls, [1])
+
+
+class TestSelectionMarker(unittest.TestCase):
+    """علامة >> تتحرك مع الفهرس (شريط MenuList لا يتحرك على الجهاز)."""
+
+    def test_marker_moves_with_down_key(self):
+        scr = MediaScreen(session=None, items=_items())
+        scr.set_items(_items())
+        self.assertTrue(scr._last_rendered[0][0].startswith(">> "))
+        scr.key_down()
+        self.assertEqual(scr.selected_index, 1)
+        self.assertTrue(scr._last_rendered[1][0].startswith(">> "))
+        self.assertFalse(scr._last_rendered[0][0].startswith(">> "))
+        scr.key_down()
+        self.assertTrue(scr._last_rendered[2][0].startswith(">> "))
+
+
+
+class TestWindowedListAndCategories(unittest.TestCase):
+    def test_window_follows_selection_below_fold(self):
+        items = [MediaItem(id=str(i), name="ch%d" % i, kind=MediaKind.LIVE,
+                           source_id="s", stream_url="http://x/%d" % i)
+                 for i in range(30)]
+        scr = MediaScreen(session=None, items=items)
+        scr.refresh()
+        self.assertEqual(len(scr._last_rendered), 8)  # صفوف القنوات افتراضياً
+        for _ in range(14):  # ضغطتان لعبور صف الاختصارات والصف الملون
+            scr.key_down()
+        self.assertEqual(scr.selected_index, 12)
+        self.assertEqual(scr._window_start, 8)
+        marked = [r[0] for r in scr._last_rendered if r[0].startswith(">> ")]
+        self.assertEqual(len(marked), 1)
+        self.assertIn("ch2", marked[0])  # فرز بالاسم
+
+    def test_left_right_cycle_categories(self):
+        items = [
+            MediaItem(id="1", name="a", kind=MediaKind.LIVE, source_id="s",
+                      stream_url="http://x/a", group="News"),
+            MediaItem(id="2", name="b", kind=MediaKind.LIVE, source_id="s",
+                      stream_url="http://x/b", group="Docs"),
+        ]
+        scr = MediaScreen(session=None, items=items)
+        scr.refresh()
+        self.assertIn("الكل", scr._category_line())
+        scr.key_right()
+        self.assertNotIn("الكل", scr._category_line())
+        scr.key_left()
+        self.assertIn("الكل", scr._category_line())

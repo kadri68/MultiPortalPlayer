@@ -14,6 +14,9 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urljoin
@@ -116,17 +119,22 @@ class StalkerProvider(BaseProvider):
     provider_type = "stalker"
     max_pages = STALKER_MAX_PAGES  # سقف الترقيم الكامل
 
-    def __init__(self, source: Source, *, timeout: float = 15.0, retries: int = 2,
+    def __init__(self, source: Source, *, timeout: float = 8.0, retries: int = 1,
                  user_agent: Optional[str] = None, verify_tls: bool = True,
                  headers: Optional[Dict[str, str]] = None,
                  mac: Optional[str] = None, token: Optional[str] = None,
                  profile: Optional[str] = None, timezone: Optional[str] = None,
                  language: Optional[str] = None, auto_reauth: bool = True,
+                 data_dir: Optional[str] = None,
                  max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         super().__init__(source, timeout=timeout, retries=retries,
                          user_agent=user_agent or _MAG_UA, verify_tls=verify_tls,
                          headers=headers, max_bytes=max_bytes)
-        portal = _s(source.url) or _s(source.portal)
+        _extra = getattr(source, "extra", {}) or {}
+        portal = (_s(getattr(source, "url", None))
+                  or _s(getattr(source, "portal", None))
+                  or _s(_extra.get("portal")) or _s(_extra.get("host"))
+                  or _s(_extra.get("url")))
         if not portal:
             raise ProviderError("Stalker: portal/url مطلوب", provider=self.provider_type)
         self.portal = portal
@@ -144,7 +152,19 @@ class StalkerProvider(BaseProvider):
         self.language = _safe_language(_s(language) or _s(source.language))
         self.auto_reauth = auto_reauth
         self.profile_info: Dict[str, Any] = {}   # نتيجة get_profile
-        self.load_url = self._resolve_load_url(portal)
+        self.data_dir = data_dir
+        self._endpoint_locked = False
+        self._tried_endpoints = set()
+        self._best_endpoint = None
+        self._returned_to_best = False
+        self._endpoint_switches = 0
+        self._profile_loaded = False
+        self._candidates = self._candidate_load_urls(portal)
+        cached = self._cached_endpoint()
+        if cached and cached in self._candidates:
+            self._candidates.remove(cached)
+            self._candidates.insert(0, cached)
+        self.load_url = self._candidates[0]
 
     # ------------------------------------------------------------------
     # تهيئة الـ endpoint + headers
@@ -160,6 +180,121 @@ class StalkerProvider(BaseProvider):
             base = base[:-2].rstrip("/")
         return base + "/server/load.php"
 
+    @classmethod
+    def _candidate_load_urls(cls, portal: str) -> List[str]:
+        """مسارات API المعروفة لبوابة بهذه الصيغة، بترتيب الاحتمال."""
+        base = portal.strip().rstrip("/")
+        low = base.lower()
+        # جذر المضيف (scheme://host:port)
+        match = re.match(r"^(https?://[^/]+)(/.*)?$", base, re.IGNORECASE)
+        root = match.group(1) if match else base
+        path = (match.group(2) or "") if match else ""
+        if low.endswith(("server/load.php", "portal.php")):
+            alt = (base[:-len("server/load.php")] + "portal.php"
+                   if low.endswith("server/load.php")
+                   else base[:-len("portal.php")] + "server/load.php")
+            candidates = [base, alt]
+        elif path.lower().rstrip("/").endswith("/stalker_portal/c"):
+            candidates = [root + "/stalker_portal/server/load.php",
+                          root + "/stalker_portal/portal.php",
+                          root + "/server/load.php", root + "/portal.php"]
+        elif path.lower().rstrip("/").endswith("/ministra"):
+            candidates = [root + "/stalker_portal/server/load.php",
+                          root + "/server/load.php", root + "/portal.php",
+                          root + "/ministra/server/load.php"]
+        elif path and path != "/":
+            prefix = base[:-2].rstrip("/") if low.endswith("/c") else base
+            candidates = [prefix + "/server/load.php",
+                          prefix + "/portal.php",
+                          root + "/server/load.php", root + "/portal.php",
+                          root + "/stalker_portal/server/load.php"]
+        else:
+            candidates = [root + "/server/load.php", root + "/portal.php",
+                          root + "/stalker_portal/server/load.php",
+                          root + "/stalker_portal/portal.php"]
+        out: List[str] = []
+        for url in candidates:
+            if url not in out:
+                out.append(url)
+        return out
+
+    def _endpoint_cache_path(self) -> Optional[str]:
+        if not self.data_dir:
+            return None
+        return os.path.join(self.data_dir, "stalker_endpoints.json")
+
+    def _cached_endpoint(self) -> Optional[str]:
+        path = self._endpoint_cache_path()
+        if not path:
+            return None
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            value = data.get(self.portal_root) if isinstance(data, dict) else None
+            return value if isinstance(value, str) and value else None
+        except Exception:
+            return None
+
+    def _remember_endpoint(self) -> None:
+        path = self._endpoint_cache_path()
+        if not path:
+            return
+        try:
+            data = {}
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+            data[self.portal_root] = self.load_url
+            os.makedirs(self.data_dir, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            pass
+
+    def _next_endpoint(self) -> bool:
+        """الانتقال لمسار API التالي عند رد HTML أو 404."""
+        # مسموح حتى بعد نجاح المصافحة: بوابات تنجح مصافحتها على مسار
+        # ثم ترد HTML على طلب المجموعات، فلا يُقفل المسار نهائياً.
+        if self._endpoint_switches >= 6:
+            return False  # منع التنقل المتكرر بين المسارين
+        self._endpoint_switches += 1
+        self._tried_endpoints.add(self.load_url)
+        for candidate in self._candidates:
+            if candidate not in self._tried_endpoints:
+                try:
+                    from ..ui.crash_logger import append_log
+                except ImportError:
+                    append_log = None  # type: ignore
+                if append_log is not None:
+                    from urllib.parse import urlparse as _up
+                    append_log("stalker.endpoint",
+                               "try path=%s" % _up(candidate).path)
+                self.load_url = candidate
+                self.token = None
+                self._profile_loaded = False
+                self._endpoint_locked = False
+                return True
+        # الرجوع لأفضل مسار نجحت مصافحته مرة أخيرة لجلب القنوات
+        if (self._best_endpoint and not self._returned_to_best
+                and self._best_endpoint != self.load_url):
+            self._returned_to_best = True
+            self.load_url = self._best_endpoint
+            self.token = None
+            self._profile_loaded = False
+            self._endpoint_locked = False
+            return True
+        return False
+
     def _logo(self, value: Any) -> Optional[str]:
         """شعار: النسبي يُربط بجذر البوابة، والمطلق يبقى كما هو."""
         return _stalker_logo(value, self.portal_root)
@@ -173,8 +308,10 @@ class StalkerProvider(BaseProvider):
 
     def _headers(self) -> Dict[str, str]:
         # language/timezone منقّاة (بلا ; أو أسطر) حتى لا تُحقن كوكيز إضافية.
-        cookie = "mac=%s; stb_lang=%s; timezone=%s" % (
-            self.mac, _safe_language(self.language), _safe_timezone(self.timezone))
+        cookie = "mac=%s; stb_lang=%s; timezone=%s; adid=%s" % (
+            self.mac, _safe_language(self.language),
+            _safe_timezone(self.timezone),
+            hashlib.md5(self.mac.encode('utf-8')).hexdigest())
         hdrs = {
             "User-Agent": self.user_agent,
             "X-User-Agent": "Model: MAG250; Link: WiFi",
@@ -207,10 +344,33 @@ class StalkerProvider(BaseProvider):
         try:
             resp = http_request(url, **kwargs)
             data = resp.json()
-        except AuthenticationError:
+        except (ParseError, NotFoundError) as exc:
+            # رد HTML أو 404: مسار API خاطئ غالباً؛ جرّب المسار التالي.
+            if action not in ("handshake", "get_profile") \
+                    and self._next_endpoint():
+                self.handshake()
+                try:
+                    self.get_profile()
+                except ProviderError:
+                    pass
+                return self._api(type_, action, params,
+                                 _reauth_done=_reauth_done)
+            if isinstance(exc, ParseError):
+                raise ParseError(
+                    "Stalker: البوابة ردت بصفحة لا ببيانات "
+                    "(مسار غير صحيح أو حظر من الخادم)",
+                    provider=self.provider_type) from exc
+            raise NotFoundError(
+                "Stalker: مسار البوابة غير موجود على الخادم (404)",
+                provider=self.provider_type) from exc
+        except AuthenticationError as exc:
             if self.auto_reauth and not _reauth_done:
                 self.handshake()
                 return self._api(type_, action, params, _reauth_done=True)
+            if getattr(exc, "status", None) == 403:
+                raise AuthenticationError(
+                    "Stalker: الخادم حظر الحساب أو عنوان MAC (403)",
+                    provider=self.provider_type) from exc
             raise
         except ProviderError:
             raise
@@ -286,6 +446,21 @@ class StalkerProvider(BaseProvider):
                                           "page_size", "limit"))
             if total and len(collected) >= total:
                 break
+            if page_no == 1 and total and per_page and total > per_page:
+                # جلب بقية الصفحات بالتوازي بدل واحدة بعد واحدة.
+                import math
+                from concurrent.futures import ThreadPoolExecutor
+                pages = list(range(2, min(cap, math.ceil(total / per_page)) + 1))
+                def _fetch(pno):
+                    try:
+                        d = self._api(type_, action, dict(params, p=pno))
+                        return pno, self._data_list(self._js(d))
+                    except Exception:
+                        return pno, []
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    for _pno, page_items in sorted(pool.map(_fetch, pages)):
+                        collected.extend(page_items)
+                break
             if per_page and len(items) < per_page:
                 break
             if first_size is None:
@@ -316,6 +491,10 @@ class StalkerProvider(BaseProvider):
                 "Stalker: handshake لم يُعِد token صالحاً (تحقق من MAC/البوابة)",
                 provider=self.provider_type)
         self.token = token
+        if not self._endpoint_locked:
+            self._endpoint_locked = True
+            self._best_endpoint = self.load_url
+            self._remember_endpoint()
         return js
 
     # alias
@@ -324,22 +503,95 @@ class StalkerProvider(BaseProvider):
         return self.token
 
     def authenticate(self) -> bool:
-        """handshake + تحقق؛ يرفع عند الفشل."""
-        self.handshake()
-        return True
+        """تسلسل دخول MAG كامل: handshake ثم get_profile.
+
+        فتح المجموعات مباشرة دون الملف الشخصي يجعل بوابات كثيرة
+        ترد HTML أو 403. فشل الملف الشخصي وحده لا يمنع المحاولة.
+        """
+        while True:
+            try:
+                self.handshake()
+                if not self._profile_loaded:
+                    self.get_profile()
+                return True
+            except (ParseError, NotFoundError):
+                if not self._next_endpoint():
+                    raise
+            except AuthenticationError as exc:
+                if getattr(exc, "status", None) == 403 \
+                        and self._next_endpoint():
+                    continue
+                raise
+            except ProviderError:
+                # فشل ملف شخصي غير HTML/حظر: جرّب التصفح رغم ذلك
+                self._profile_loaded = True
+                return True
+
+    def _mag_profile(self) -> str:
+        try:
+            from ..app_settings import load_settings
+        except ImportError:
+            try:
+                from app_settings import load_settings  # type: ignore
+            except ImportError:
+                return "MAG250"
+        try:
+            value = load_settings(getattr(self, "data_dir", None)).get(
+                "mag_profile", "auto")
+        except Exception:
+            return "MAG250"
+        return value if value in ("MAG250", "MAG254", "MAG256") else "MAG250"
+
+    def _device_ids(self) -> Dict[str, str]:
+        digest = hashlib.sha256(self.mac.encode("utf-8")).hexdigest()
+        sn = hashlib.md5(self.mac.encode("utf-8")).hexdigest()[:13].upper()
+        return {"sn": sn, "device_id": digest.upper(),
+                "device_id2": digest.upper(),
+                "signature": hashlib.sha256(
+                    (self.mac + sn).encode("utf-8")).hexdigest().upper()}
 
     def get_profile(self) -> Dict[str, Any]:
-        """`type=stb&action=get_profile` → معلومات المستخدم/البوابة."""
-        data = self._api("stb", "get_profile", {"mac": self.mac, "profile": self.profile})
+        """`type=stb&action=get_profile` ببيانات تعريف جهاز MAG كاملة.
+
+        بوابات كثيرة تحظر (403) أو ترد HTML إن نقصت هذه البيانات،
+        وهي ما ترسله تطبيقات Stalker على الأندرويد.
+        """
+        ids = self._device_ids()
+        params = {
+            "hd": 1,
+            "ver": ("ImageDescription: 0.2.18-r23-250; "
+                    "ImageDate: Wed Aug 29 10:49:53 EEST 2018; "
+                    "PORTAL version: 5.6.1; API Version: JS API version: 343; "
+                    "STB API version: 146; Player Engine version: 0x566"),
+            "num_banks": 2,
+            "sn": ids["sn"],
+            "stb_type": self._mag_profile(),
+            "image_version": 218,
+            "video_out": "hdmi",
+            "device_id": ids["device_id"],
+            "device_id2": ids["device_id2"],
+            "signature": ids["signature"],
+            "auth_second_step": 0,
+            "hw_version": "1.7-BD-00",
+            "not_valid_token": 0,
+            "mac": self.mac,
+        }
+        if self.profile:
+            params["profile"] = self.profile
+        data = self._api("stb", "get_profile", params)
         js = self._js(data)
         self.profile_info = js if isinstance(js, dict) else {}
+        self._profile_loaded = True
         return self.profile_info
 
     # ------------------------------------------------------------------
     # المباشر (Live TV)
     # ------------------------------------------------------------------
     def live_categories(self) -> List[Category]:
-        data = self._api("itv", "get_genres")
+        try:
+            data = self._api("itv", "get_genres")
+        except (ParseError, NotFoundError):
+            return []  # العناصر تُجلب مباشرة دون مجموعات
         return _stalker_categories(self._js(data), MediaKind.LIVE)
 
     # alias
@@ -351,6 +603,7 @@ class StalkerProvider(BaseProvider):
         """قنوات مباشرة. ``page=None`` (افتراضي) يجلب كل الصفحات (سقف 200)؛
         رقم صريح يجلب تلك الصفحة فقط."""
         params = {"genre": category_id if category_id not in (None, "") else "*",
+                  "fav": "0", "sortby": "number", "hd": "1",
                   "JsHttpRequest": "1-xml"}
         return [self._live_from_raw(x)
                 for x in self._paged_items("itv", "get_ordered_list", params, page)]
@@ -382,7 +635,10 @@ class StalkerProvider(BaseProvider):
     # VOD
     # ------------------------------------------------------------------
     def vod_categories(self) -> List[Category]:
-        data = self._api("vod", "get_categories")
+        try:
+            data = self._api("vod", "get_categories")
+        except (ParseError, NotFoundError):
+            return []  # العناصر تُجلب مباشرة دون مجموعات
         return _stalker_categories(self._js(data), MediaKind.MOVIE)
 
     def vod_streams(self, category_id: Optional[str] = None,
@@ -420,7 +676,10 @@ class StalkerProvider(BaseProvider):
     # المسلسلات (Series)
     # ------------------------------------------------------------------
     def series_categories(self) -> List[Category]:
-        data = self._api("series", "get_categories")
+        try:
+            data = self._api("series", "get_categories")
+        except (ParseError, NotFoundError):
+            return []  # العناصر تُجلب مباشرة دون مجموعات
         return _stalker_categories(self._js(data), MediaKind.SERIES)
 
     def series(self, category_id: Optional[str] = None,

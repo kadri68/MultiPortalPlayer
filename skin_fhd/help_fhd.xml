@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<screen name="HelpScreen" position="0,0" size="1920,1080" title="MultiPortalKadripro" backgroundColor="#10101E">
+	<eLabel position="0,0" size="1920,96" backgroundColor="#16213E" zPosition="-1" />
+	<widget name="title" position="50,18" size="1500,60" font="Regular;44" foregroundColor="#FFFFFF" backgroundColor="#16213E" transparent="1" valign="center" />
+	<widget name="list" position="80,140" size="1760,760" scrollbarMode="showOnDemand"
+		font="Regular;40" itemHeight="72"
+		foregroundColor="#FFFFFF" backgroundColor="#10101E" selectionForegroundColor="#FFFFFF" selectionBackgroundColor="#E94560" selectionDisabled="1" />
+	<widget name="status" position="80,940" size="1760,50" font="Regular;32" foregroundColor="#FFC857" transparent="1" valign="center" />
+</screen>
