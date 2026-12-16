@@ -472,3 +472,18 @@ class TestSubDLDownloadLimits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCleanFilmTitle(unittest.TestCase):
+    def test_english_noise_removed(self):
+        from MultiPortalPlayer.player.subtitles import clean_film_title
+        self.assertEqual(clean_film_title(
+            "[AR] The Matrix (1999) 1080p BluRay x264 Arabic Subbed"),
+            ("The Matrix", 1999))
+        self.assertEqual(clean_film_title(
+            "Inception.2010.2160p.WEB-DL.HEVC"), ("Inception", 2010))
+    def test_arabic_kept_cleaned(self):
+        from MultiPortalPlayer.player.subtitles import clean_film_title
+        title, year = clean_film_title("EGYPT | فيلم عربي (1954) HD")
+        self.assertEqual(year, 1954)
+        self.assertNotIn("HD", title)

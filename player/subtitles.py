@@ -41,7 +41,7 @@ __all__ = [
     "SubtitleSettings", "SubtitleColor", "SubtitlePosition",
     "SubtitleError", "SubDLError", "SubtitleFormatError", "SubtitleToolUnavailable",
     "SubDLClient", "SubDLResult", "DownloadedSubtitle", "SUBDL_DEFAULT_API_KEY",
-    "load_subdl_api_key", "SubtitleSettingsStore",
+    "load_subdl_api_key", "clean_film_title", "SubtitleSettingsStore",
     "detect_format", "parse_timestamp", "format_timestamp", "ms_to_srt",
     "ass_to_srt", "convert_to_srt", "clean_ass_text", "shift_srt", "apply_delay",
     "list_subtitle_files", "find_embedded", "collect_tracks",
@@ -1047,8 +1047,8 @@ class SubDLClient:
         for path in written:
             fmt = SubtitleFormat.from_value(os.path.splitext(path)[1].lstrip("."))
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    data = fh.read()
+                with open(path, "rb") as fh:
+                    data = decode_subtitle_bytes(fh.read())
             except OSError:
                 data = None
             srt_path = None
@@ -1181,3 +1181,188 @@ class SubtitleSettingsStore:
 
     def make_subdl(self, **kwargs: Any) -> SubDLClient:
         return SubDLClient.from_settings(self.settings, **kwargs)
+
+
+_NOISE_WORDS = {
+    "hd","fhd","uhd","4k","8k","sd","720p","1080p","2160p","480p","360p",
+    "bluray","blu-ray","web-dl","webdl","webrip","hdrip","dvdrip","brrip",
+    "hdtv","x264","x265","h264","h265","hevc","aac","ac3","dts","hdr",
+    "ar","en","fr","es","tr","de","it","arabic","english","french","multi","subbed","dubbed","subtitle",
+    "subtitles","vosfr","vostfr","truefrench","cam","ts","telesync",
+    "مترجم","مدبلج","فيلم","مسلسل","عربي","انجليزي","إنجليزي","فرنسي","جودة","عالية",
+}
+_COUNTRY_WORDS = {"egypt","egyptian","مصر","مصري","arab","saudi","morocco",
+                  "algeria","tunisia","lebanon","syria","jordan","iraq",
+                  "kuwait","qatar","uae","turkish","turkey","india","indian"}
+
+def clean_film_title(raw):
+    """تنظيف اسم فيلم للبحث: (اسم نظيف, سنة أو None)."""
+    text = str(raw or "")
+    year = None
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", text)
+    if m:
+        year = int(m.group(1))
+    # إزالة مقاطع بين أقواس/معقوفات
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}", " ", text)
+    # فصل بفواصل شائعة وأخذ أطول مقطع ذي معنى
+    text = re.sub(r"[┃│▎▏|]", "|", text.replace("_", " ").replace(".", " "))
+    parts = re.split(r"\s*[|/\\:;،,]\s*|\s+-\s+", text)
+    cleaned_parts = []
+    for part in parts:
+        words = []
+        for w in part.split():
+            lw = w.strip("-–—*★☆•·").lower()
+            if not lw or lw in _NOISE_WORDS or lw in _COUNTRY_WORDS:
+                continue
+            if re.fullmatch(r"(19|20)\d{2}", lw):
+                continue
+            if re.fullmatch(r"s\d{1,2}e\d{1,2}", lw):
+                continue
+            words.append(w.strip("-–—*★☆•·"))
+        if words:
+            cleaned_parts.append(" ".join(words))
+    if not cleaned_parts:
+        return ("", year)
+    # تفضيل مقطع لاتيني (إنجليزي) إن وجد، وإلا الأطول
+    latin = [c for c in cleaned_parts if re.search(r"[A-Za-z]{2,}", c)]
+    title = max(latin or cleaned_parts, key=len)
+    title = re.sub(r"\s+", " ", title).strip(" -–—")
+    title = re.sub(r"^(EN|FR|AR|ES|TR|DE|IT|MULTI|VOSTFR|VF|VO)\b\s*", "", title, flags=re.I)
+    if not title and cleaned_parts:
+        title = max(cleaned_parts, key=len)
+    return (title, year)
+
+
+def decode_subtitle_bytes(data):
+    """فك ترميز ملف ترجمة: UTF-8 أولاً ثم Windows-1256 (عربي شائع)."""
+    if isinstance(data, str):
+        return data
+    raw = bytes(data or b"")
+    for enc in ("utf-8-sig", "cp1256"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_srt_cues(text):
+    """تحليل SRT إلى [(start_ms, end_ms, text)] مرتبة."""
+    cues = []
+    blocks = re.split(r"\n\s*\n", str(text or "").replace("\r\n", "\n"))
+    for block in blocks:
+        lines = [ln.strip() for ln in block.strip().split("\n") if ln.strip()]
+        timing = None
+        body = []
+        for ln in lines:
+            m = re.match(r"(\d+:\d+:\d+[,\.]\d+)\s*-->\s*(\d+:\d+:\d+[,\.]\d+)", ln)
+            if m:
+                timing = (parse_timestamp(m.group(1)), parse_timestamp(m.group(2)))
+            elif timing is not None:
+                body.append(re.sub(r"<[^>]+>", "", ln))
+        if timing and body:
+            cues.append((timing[0], timing[1], "\n".join(body)))
+    return sorted(cues)
+
+def cue_at(cues, position_ms, delay_ms=0):
+    """نص الترجمة عند موضع التشغيل مع التأخير."""
+    t = int(position_ms) - int(delay_ms or 0)
+    for start, end, text in cues or []:
+        if start <= t <= end:
+            return text
+        if start > t:
+            break
+    return ""
+
+
+# ---- تذكّر ملف الترجمة المختار لكل فيلم ----
+def subtitle_choice_key(clean_title, year=None):
+    """مفتاح ثابت للفيلم: الاسم النظيف + السنة (بلا روابط/أسرار)."""
+    title = re.sub(r"\s+", " ", str(clean_title or "").strip().lower())
+    return "%s|%s" % (title, int(year) if year else "")
+
+
+def _choices_path(data_dir):
+    return os.path.join(data_dir, "subtitles", "choices.json")
+
+
+def save_subtitle_choice(data_dir, clean_title, year, language, srt_path):
+    """حفظ اختيار الترجمة للفيلم؛ يُحفظ اسم الملف فقط داخل مجلد subtitles."""
+    import json as _json
+    base = os.path.basename(str(srt_path or ""))
+    if not data_dir or not clean_title or not base:
+        return False
+    path = _choices_path(data_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            loaded = _json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        pass
+    data[subtitle_choice_key(clean_title, year)] = {
+        "file": base, "lang": str(language or "ar"),
+        "title": str(clean_title), "year": int(year) if year else None}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    return True
+
+
+def load_subtitle_choice(data_dir, clean_title, year=None):
+    """إرجاع مسار ملف الترجمة المحفوظ للفيلم إن وُجد على القرص، وإلا None."""
+    import json as _json
+    if not data_dir or not clean_title:
+        return None
+    try:
+        with open(_choices_path(data_dir), encoding="utf-8") as fh:
+            data = _json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(subtitle_choice_key(clean_title, year))
+    if entry is None:
+        # سنة مختلفة/مفقودة بين مرتين: طابق الاسم النظيف وحده
+        prefix = subtitle_choice_key(clean_title, None).rsplit("|", 1)[0] + "|"
+        for key, value in data.items():
+            if str(key).startswith(prefix):
+                entry = value
+                break
+    if not isinstance(entry, dict):
+        return None
+    base = os.path.basename(str(entry.get("file") or ""))
+    if not base:
+        return None
+    full = os.path.join(data_dir, "subtitles", base)
+    return full if os.path.isfile(full) and os.path.getsize(full) > 0 else None
+
+
+
+def clear_subtitle_choice(data_dir, clean_title, year=None):
+    """فك ارتباط الترجمة المحفوظة بالفيلم؛ يعيد True إن حُذف اختيار."""
+    import json as _json
+    if not data_dir or not clean_title:
+        return False
+    path = _choices_path(data_dir)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = _json.load(fh)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    prefix = subtitle_choice_key(clean_title, None).rsplit("|", 1)[0] + "|"
+    keys = [k for k in data if str(k).startswith(prefix)]
+    if not keys:
+        return False
+    for k in keys:
+        del data[k]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    return True

@@ -371,3 +371,175 @@ class TestShortcutFocusAndLabels(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSubtitleControls(unittest.TestCase):
+    def test_settings_cycle_and_persist(self):
+        import tempfile, app_settings
+        with tempfile.TemporaryDirectory() as d:
+            app_settings._cache.clear()
+            self.assertEqual(app_settings.load_settings(d)["sub_lang"], "ar")
+            self.assertEqual(app_settings.cycle_sub_setting(d, "sub_size"), "large")
+            self.assertEqual(app_settings.cycle_sub_setting(d, "sub_color"), "yellow")
+            self.assertEqual(app_settings.cycle_sub_setting(d, "sub_bg"), "none")
+            self.assertEqual(app_settings.cycle_sub_setting(d, "sub_pos"), 1)
+            self.assertEqual(app_settings.cycle_sub_setting(d, "sub_lang"), "en")
+            app_settings._cache.clear()
+            st = app_settings.load_settings(d)
+            self.assertEqual((st["sub_size"], st["sub_color"], st["sub_bg"], st["sub_pos"], st["sub_lang"]),
+                             ("large", "yellow", "none", 1, "en"))
+
+    def test_huge_sizes_and_choice_memory(self):
+        import os, tempfile, app_settings
+        with tempfile.TemporaryDirectory() as d:
+            app_settings._cache.clear()
+            for expected in ("large", "xlarge", "huge", "xhuge", "small"):
+                self.assertEqual(
+                    app_settings.cycle_sub_setting(d, "sub_size"), expected)
+            app_settings._cache.clear()
+            self.assertEqual(app_settings.load_settings(d)["sub_size"], "small")
+            from MultiPortalPlayer.player.subtitles import (
+                save_subtitle_choice, load_subtitle_choice)
+            sub_dir = os.path.join(d, "subtitles"); os.makedirs(sub_dir)
+            srt = os.path.join(sub_dir, "film_ar.srt")
+            with open(srt, "w", encoding="utf-8") as fh:
+                fh.write("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n")
+            self.assertTrue(save_subtitle_choice(d, "Some Film", 2024, "ar", srt))
+            self.assertEqual(load_subtitle_choice(d, "Some Film", 2024), srt)
+            self.assertEqual(load_subtitle_choice(d, "some film", None), srt)
+            self.assertIsNone(load_subtitle_choice(d, "Other Film", 2024))
+            os.remove(srt)
+            self.assertIsNone(load_subtitle_choice(d, "Some Film", 2024))
+
+    def test_wrap_huge_subtitle(self):
+        from MultiPortalPlayer.ui.player_screen import SeekbarOverlayScreen
+        long_line = " ".join(["كلمة"] * 40)
+        wrapped = SeekbarOverlayScreen._wrap(long_line, 104)
+        self.assertGreaterEqual(wrapped.count("\n"), 1)
+        self.assertLessEqual(len(wrapped.split("\n")), 3)
+
+    def test_srt_cues_and_delay(self):
+        from MultiPortalPlayer.player.subtitles import parse_srt_cues, cue_at
+        cues = parse_srt_cues("1\n00:00:01,000 --> 00:00:03,000\nمرحبا\n\n2\n00:00:04,000 --> 00:00:05,500\n<b>أهلا</b>\n")
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cue_at(cues, 2000), "مرحبا")
+        self.assertEqual(cue_at(cues, 2000, 1500), "")
+        self.assertEqual(cue_at(cues, 4500), "أهلا")
+        from MultiPortalPlayer.player.subtitles import clean_film_title
+        self.assertEqual(clean_film_title("EN ▎ G20")[0], "G20")
+
+
+class TestListCacheV2(unittest.TestCase):
+    def test_roundtrip_and_legacy_read(self):
+        import json, os, tempfile, list_cache
+        from MultiPortalPlayer.providers.media import MediaItem, MediaKind
+
+        class Cat:
+            id = "7"; name = "أفلام"
+        items = [MediaItem(id="1", name="Film", kind=MediaKind.MOVIE,
+                           stream_id="9", category_id="7"),
+                 MediaItem(id="2", name="Chan", kind=MediaKind.LIVE)]
+        with tempfile.TemporaryDirectory() as d:
+            size = list_cache.save_list(d, "k|u", "movies", items, [Cat()])
+            self.assertGreater(size, 0)
+            self.assertTrue(list_cache.cache_exists(d, "k|u", "movies"))
+            self.assertTrue(list_cache.cache_is_current(d, "k|u", "movies"))
+            got, cats, saved = list_cache.load_list(d, "k|u", "movies")
+            self.assertEqual([g["name"] for g in got], ["Film", "Chan"])
+            self.assertEqual(got[0]["kind"], "movie")
+            self.assertEqual(cats[0]["name"], "أفلام")
+            # صيغة قديمة (قاموس لكل عنصر) ما تزال تُقرأ
+            path = list_cache._cache_file(d, "old", "live")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"saved_at": 5, "items": [{"name": "X", "kind": "live"}],
+                           "categories": [{"id": 1, "name": "G"}]}, fh)
+            got, cats, saved = list_cache.load_list(d, "old", "live")
+            self.assertEqual(got[0]["name"], "X")
+            self.assertFalse(list_cache.cache_is_current(d, "old", "live"))
+
+    def test_seekbar_does_not_clear_subtitle_cues(self):
+        import pathlib
+        src = pathlib.Path("ui/player_screen.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count("self._sub_cues = []"), 2)  # التهيئة + إلغاء الترجمة فقط
+
+
+class TestSubtitleEncoding(unittest.TestCase):
+    def test_cp1256_arabic_srt_decodes(self):
+        from MultiPortalPlayer.player.subtitles import (
+            decode_subtitle_bytes, parse_srt_cues)
+        raw = "1\n00:00:01,000 --> 00:00:03,000\nمرحبا بالعالم\n".encode("cp1256")
+        cues = parse_srt_cues(decode_subtitle_bytes(raw))
+        self.assertEqual(cues[0][2], "مرحبا بالعالم")
+        raw8 = "مرحبا".encode("utf-8")
+        self.assertEqual(decode_subtitle_bytes(raw8), "مرحبا")
+
+
+class TestSubtitleCancelAndDigits(unittest.TestCase):
+    def test_clear_choice_unlinks_film(self):
+        import os, tempfile
+        from MultiPortalPlayer.player.subtitles import (
+            save_subtitle_choice, load_subtitle_choice, clear_subtitle_choice)
+        with tempfile.TemporaryDirectory() as d:
+            sub_dir = os.path.join(d, "subtitles"); os.makedirs(sub_dir)
+            srt = os.path.join(sub_dir, "film_ar.srt")
+            with open(srt, "w", encoding="utf-8") as fh:
+                fh.write("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n")
+            self.assertTrue(save_subtitle_choice(d, "Some Film", 2024, "ar", srt))
+            self.assertTrue(clear_subtitle_choice(d, "some film", None))
+            self.assertIsNone(load_subtitle_choice(d, "Some Film", 2024))
+            self.assertFalse(clear_subtitle_choice(d, "Some Film", 2024))
+
+    def test_step_setting_clamps_at_ends(self):
+        import tempfile, app_settings
+        with tempfile.TemporaryDirectory() as d:
+            app_settings._cache.clear()
+            self.assertEqual(app_settings.step_sub_setting(d, "sub_size", 1), "large")
+            self.assertEqual(app_settings.step_sub_setting(d, "sub_size", -1), "medium")
+            for _ in range(6):
+                value = app_settings.step_sub_setting(d, "sub_size", -1)
+            self.assertEqual(value, "small")  # لا التفاف عند الطرف
+            self.assertEqual(app_settings.step_sub_setting(d, "sub_pos", -1), 0)
+            self.assertEqual(app_settings.step_sub_setting(d, "sub_pos", 1), 1)
+
+    def test_digit_controls_and_cancel(self):
+        import os, tempfile
+        from MultiPortalPlayer import app_settings
+        from MultiPortalPlayer.ui.player_screen import ChannelPlayerScreen
+        from MultiPortalPlayer.player.subtitles import (
+            save_subtitle_choice, load_subtitle_choice)
+
+        class Item:
+            name = "Some Film 2024"
+            kind = "movie"
+            group = ""; category_name = ""; number = 1
+        with tempfile.TemporaryDirectory() as d:
+            app_settings._cache.clear()
+            sub_dir = os.path.join(d, "subtitles"); os.makedirs(sub_dir)
+            srt = os.path.join(sub_dir, "film_ar.srt")
+            with open(srt, "w", encoding="utf-8") as fh:
+                fh.write("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n")
+            save_subtitle_choice(d, "Some Film", 2024, "ar", srt)
+            player = ChannelPlayerScreen(None, None, [Item()], 0)
+            player._data_dir = lambda: d
+            player._sub_cues = [(0, 2000, "مرحبا")]
+            player._sub_digit(6); player._sub_digit(6)
+            self.assertEqual(player._sub_delay_ms, 1000)
+            player._sub_digit(4)
+            self.assertEqual(player._sub_delay_ms, 500)
+            player._sub_digit(0)
+            self.assertEqual(player._sub_delay_ms, 0)
+            player._sub_digit(3)
+            self.assertEqual(app_settings.load_settings(d)["sub_size"], "large")
+            player._sub_digit(1)
+            self.assertEqual(app_settings.load_settings(d)["sub_size"], "medium")
+            player._sub_digit(2)
+            self.assertEqual(app_settings.load_settings(d)["sub_color"], "yellow")
+            player._sub_digit(9)
+            self.assertEqual(app_settings.load_settings(d)["sub_pos"], 1)
+            player._sub_digit(7)
+            self.assertEqual(app_settings.load_settings(d)["sub_pos"], 0)
+            # الرقم الخام 8 (كود 9) أثناء فيلم يلغي ويفك الارتباط
+            self.assertEqual(player._on_raw_key(9, 0), 1)
+            self.assertEqual(player._sub_cues, [])
+            self.assertIsNone(load_subtitle_choice(d, "Some Film", 2024))

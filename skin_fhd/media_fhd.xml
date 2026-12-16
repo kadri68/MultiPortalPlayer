@@ -8,23 +8,23 @@
 		<convert type="ClockToText">Default</convert>
 	</widget>
 	<widget name="tabs" position="50,112" size="1820,56" font="Regular;36" foregroundColor="#E94560" halign="left" valign="center" />
-	<eLabel position="40,170" size="1840,580" backgroundColor="#16213E" zPosition="-1" />
+	<eLabel position="40,170" size="1840,636" backgroundColor="#16213E" zPosition="-1" />
 	<widget name="groups" position="50,178" size="430,560" font="Regular;36" foregroundColor="#FFFFFF" transparent="1" />
 	<widget name="list" position="510,178" size="700,560" scrollbarMode="showOnDemand"
 		font="Regular;36" itemHeight="78"
 		foregroundColor="#FFFFFF" backgroundColor="#16213E" selectionForegroundColor="#FFFFFF" foregroundColorSelected="#FFFFFF" selectionBackgroundColor="#E94560" selectionDisabled="1" />
-	<widget name="selected" position="50,742" size="1400,68" font="Regular;26" foregroundColor="#2ECC71" transparent="1" valign="center" />
+	<widget name="selected" position="50,742" size="1180,62" font="Regular;26" foregroundColor="#2ECC71" backgroundColor="#16213E" valign="center" />
 	<widget name="VideoPicture" source="session.VideoPicture" render="Pig" position="1250,178" size="620,350" backgroundColor="#FF000000" transparent="1" zPosition="2" />
 	<widget name="cover" position="1250,545" size="180,100" alphatest="blend" scale="1" />
-	<widget name="info" position="1250,655" size="620,140" font="Regular;32" foregroundColor="#FFFFFF" transparent="1" />
+	<widget name="info" position="1240,648" size="640,156" font="Regular;32" foregroundColor="#FFFFFF" backgroundColor="#16213E" />
 	<eLabel position="50,812" size="1820,80" backgroundColor="#16213E" zPosition="-1" />
 	<widget name="search" position="70,814" size="1780,40" font="Regular;34" backgroundColor="#16213E" foregroundColor="#FFFFFF" transparent="1" valign="center" />
 	<widget name="status" position="70,856" size="1780,38" font="Regular;28" foregroundColor="#FFC857" transparent="1" valign="center" />
 	<eLabel position="0,896" size="1920,184" backgroundColor="#16213E" zPosition="-1" />
 	<eLabel position="40,908" size="220,56" backgroundColor="#E31B23" zPosition="1" />
 	<eLabel position="43,911" size="214,50" backgroundColor="#10101E" zPosition="2" />
-	<eLabel text="1" position="52,913" size="40,46" font="Regular;30" foregroundColor="#E31B23" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
-	<eLabel text="تفضيل" position="98,913" size="150,46" font="Regular;28" foregroundColor="#FFFFFF" backgroundColor="#10101E" transparent="1" halign="right" valign="center" zPosition="3" />
+	<eLabel text="OK" position="52,913" size="40,46" font="Regular;30" foregroundColor="#E31B23" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
+	<eLabel text="تشغيل" position="98,913" size="150,46" font="Regular;28" foregroundColor="#FFFFFF" backgroundColor="#10101E" transparent="1" halign="right" valign="center" zPosition="3" />
 	<eLabel position="272,908" size="220,56" backgroundColor="#FF8C42" zPosition="1" />
 	<eLabel position="275,911" size="214,50" backgroundColor="#10101E" zPosition="2" />
 	<eLabel text="7" position="284,913" size="40,46" font="Regular;30" foregroundColor="#FF8C42" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
@@ -71,8 +71,8 @@
 	<eLabel text="ترجمة" position="866,983" size="170,44" font="Regular;30" foregroundColor="#FFFFFF" backgroundColor="#10101E" transparent="1" valign="center" zPosition="3" />
 	<eLabel position="1064,976" size="240,58" backgroundColor="#FFC857" zPosition="1" />
 	<eLabel position="1067,979" size="234,52" backgroundColor="#10101E" zPosition="2" />
-	<eLabel text="OK" position="1078,983" size="76,44" font="Regular;30" foregroundColor="#FFC857" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
-	<eLabel text="تشغيل" position="1158,983" size="134,44" font="Regular;30" foregroundColor="#FFFFFF" backgroundColor="#10101E" transparent="1" halign="right" valign="center" zPosition="3" />
+	<eLabel text="1" position="1078,983" size="76,44" font="Regular;30" foregroundColor="#FFC857" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
+	<eLabel text="تفضيل" position="1158,983" size="134,44" font="Regular;30" foregroundColor="#FFFFFF" backgroundColor="#10101E" transparent="1" halign="right" valign="center" zPosition="3" />
 	<eLabel position="1320,976" size="260,58" backgroundColor="#7FB3D5" zPosition="1" />
 	<eLabel position="1323,979" size="254,52" backgroundColor="#10101E" zPosition="2" />
 	<eLabel text="MENU" position="1334,983" size="76,44" font="Regular;30" foregroundColor="#7FB3D5" backgroundColor="#10101E" transparent="1" halign="left" valign="center" zPosition="3" />
