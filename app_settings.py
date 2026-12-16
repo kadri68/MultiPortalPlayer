@@ -45,7 +45,7 @@ STRINGS = {
     "checking": {"ar": "جارٍ فحص الحسابات…", "en": "Checking accounts…"},
 }
 
-DEFAULTS = {"theme": "midnight", "language": "en", "page_size": 8, "rows_accounts": 8, "rows_channels": 8, "rows_groups": 8, "rows_settings": 12, "pin": "", "font_size": 40, "font_name": "Regular", "show_in_main_menu": True, "preview": False, "adult": False, "player": "auto", "mag_profile": "auto"}
+DEFAULTS = {"theme": "midnight", "language": "en", "page_size": 8, "rows_accounts": 8, "rows_channels": 8, "rows_groups": 8, "rows_settings": 12, "pin": "", "font_size": 40, "font_name": "Regular", "show_in_main_menu": True, "preview": False, "adult": False, "player": "auto", "mag_profile": "auto", "sub_size": "medium", "sub_color": "white", "sub_bg": "black", "sub_pos": 0, "sub_lang": "ar", "sub_delay_ms": 0}
 _cache: Dict[str, Any] = {}
 
 
@@ -76,6 +76,22 @@ def load_settings(data_dir: str) -> Dict[str, Any]:
             data[_key] = max(_lo, min(_hi, int(data.get(_key) or _default)))
         except Exception:
             data[_key] = _default
+    if data.get("sub_size") not in ("small", "medium", "large", "xlarge", "huge", "xhuge"):
+        data["sub_size"] = "medium"
+    if data.get("sub_color") not in ("white", "yellow", "green"):
+        data["sub_color"] = "white"
+    if data.get("sub_bg") not in ("black", "none"):
+        data["sub_bg"] = "black"
+    if data.get("sub_lang") not in ("ar", "en", "fr", "es", "tr"):
+        data["sub_lang"] = "ar"
+    try:
+        data["sub_pos"] = max(0, min(4, int(data.get("sub_pos") or 0)))
+    except Exception:
+        data["sub_pos"] = 0
+    try:
+        data["sub_delay_ms"] = max(-10000, min(10000, int(data.get("sub_delay_ms") or 0)))
+    except Exception:
+        data["sub_delay_ms"] = 0
     _cache.update({"dir": data_dir, "data": dict(data)})
     return data
 
@@ -110,3 +126,37 @@ def apply_theme(xml: str, data_dir: str) -> str:
                      ("#A0A0B0", "muted"), ("#FFC857", "warn")):
         xml = xml.replace(old, theme[key])
     return xml
+
+
+SUB_CYCLES = {
+    "sub_size": ("small", "medium", "large", "xlarge", "huge", "xhuge"),
+    "sub_color": ("white", "yellow", "green"),
+    "sub_bg": ("black", "none"),
+    "sub_lang": ("ar", "en", "fr", "es", "tr"),
+}
+
+def cycle_sub_setting(data_dir, key):
+    """تدوير إعداد ترجمة وحفظه دائماً؛ يعيد القيمة الجديدة."""
+    data = load_settings(data_dir)
+    if key == "sub_pos":
+        data[key] = (int(data.get(key) or 0) + 1) % 5
+    else:
+        opts = SUB_CYCLES[key]
+        cur = data.get(key)
+        data[key] = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
+    save_settings(data_dir, data)
+    return data[key]
+
+
+def step_sub_setting(data_dir, key, delta):
+    """خطوة واحدة في إعداد ترجمة دون التفاف عند الطرفين؛ يعيد القيمة."""
+    data = load_settings(data_dir)
+    if key == "sub_pos":
+        data[key] = max(0, min(4, int(data.get(key) or 0) + int(delta)))
+    else:
+        opts = SUB_CYCLES[key]
+        cur = data.get(key)
+        idx = opts.index(cur) if cur in opts else 0
+        data[key] = opts[max(0, min(len(opts) - 1, idx + int(delta)))]
+    save_settings(data_dir, data)
+    return data[key]

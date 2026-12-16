@@ -60,6 +60,30 @@ _TAB_KINDS = {
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"]+")
 
 
+class _LazyRows:
+    """تسلسل صفوف كسول: الطول والفهرسة دون بناء كل القواميس."""
+
+    def __init__(self, items, make_row):
+        self._items = items
+        self._make_row = make_row
+
+    def __len__(self):
+        return len(self._items)
+
+    def __bool__(self):
+        return bool(self._items)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self._make_row(i) for i in self._items[index]]
+        return self._make_row(self._items[index])
+
+    def __iter__(self):
+        for i in self._items:
+            yield self._make_row(i)
+
+
+
 def _default_provider_factory(source: Any, data_dir: Any = None) -> Any:
     try:
         from ..providers import create_provider
@@ -213,7 +237,8 @@ class MediaScreen(SafeScreen):
         if not force and tab in self._loaded_tabs and not self._is_m3u():
             self.refresh()
             return
-        if not force and self._load_from_cache(tab):
+        if not force and self._cache_available(tab):
+            self._load_cache_async(tab)
             return
         self._load_seq += 1
         seq = self._load_seq
@@ -285,78 +310,167 @@ class MediaScreen(SafeScreen):
 
     def _cache_key(self) -> str:
         src = self.media_source
-        return str(getattr(src, "id", None) or getattr(src, "url", None)
+        base = str(getattr(src, "id", None) or getattr(src, "url", None)
                    or self.title_text)
+        ident = str(getattr(src, "username", None)
+                    or getattr(src, "mac", None) or "")
+        return base + "|" + ident if ident else base
 
-    def _load_from_cache(self, tab: str) -> bool:
-        """قراءة القائمة من الذاكرة الداخلية إن وُجدت؛ لا شبكة."""
+    def _cache_keys(self):
+        src = self.media_source
+        keys = [self._cache_key()]
+        legacy = str(getattr(src, "id", None) or getattr(src, "url", None)
+                     or self.title_text)
+        if legacy not in keys:
+            keys.append(legacy)
+        return keys
+
+    def _cache_available(self, tab: str) -> bool:
         if not self.data_dir or self.media_source is None:
             return False
         try:
             try:
-                from ..list_cache import load_list
+                from ..list_cache import cache_exists
             except ImportError:
-                from list_cache import load_list  # type: ignore
-            cached = load_list(self.data_dir, self._cache_key(), tab)
-            if not cached:
-                return False
-            raw_items, raw_categories, saved_at = cached
-            if not raw_items:
-                return False
-            # قائمة M3U محلية تغيّر ملفها بعد الحفظ: اقرأ الملف من جديد
-            # بدل عرض ذاكرة قديمة (أو فارغة) لا تمثل الملف الحالي.
-            src_url = str(getattr(self.media_source, "url", "") or "")
-            if src_url.startswith(("file://", "/")):
-                import os as _os
-                local_path = src_url[7:] if src_url.startswith("file://") else src_url
-                try:
-                    if _os.path.getmtime(local_path) > saved_at:
-                        return False
-                except OSError as exc:
-                    log_exception("MediaScreen cache mtime", exc)
-            items = []
-            for raw in raw_items:
-                kind = raw.pop("kind", "live")
-                item = MediaItem(kind=MediaKind.from_value(kind)
-                                 if hasattr(MediaKind, "from_value") else MediaKind.LIVE,
-                                 **{k: v for k, v in raw.items()
-                                    if k in MediaItem.__dataclass_fields__})
-                items.append(item)
+                from list_cache import cache_exists  # type: ignore
+            return any(cache_exists(self.data_dir, k, tab)
+                       for k in self._cache_keys())
+        except Exception as exc:  # noqa: BLE001
+            log_exception("MediaScreen cache exists", exc)
+            return False
+
+    def _load_cache_async(self, tab: str) -> None:
+        """قراءة الكاش وبناء العناصر في الخلفية حتى لا تتجمد الواجهة."""
+        self._load_seq += 1
+        seq = self._load_seq
+        self.loading = True
+        self.error = None
+        self.status = "جارٍ قراءة القائمة من ذاكرة الجهاز…"
+        self.refresh()
+        import time as _time
+        started = _time.monotonic()
+
+        def work():
+            try:
+                from ..list_cache import cache_is_current
+            except ImportError:
+                from list_cache import cache_is_current  # type: ignore
+            for key in self._cache_keys():
+                got = self._read_cache(tab, key)
+                if got is not None:
+                    upgrade = key != self._cache_key() or not cache_is_current(
+                        self.data_dir, key, tab)
+                    return got + (upgrade,)
+            return None
+
+        def on_done(result, exc):
+            if seq != getattr(self, "_load_seq", -1) or self.is_closed:
+                return
+            if exc is not None or result is None:
+                append_log("cache", "miss tab=%s" % tab)
+                self.loading = False
+                self.load_tab(tab, force=True)
+                return
+            items, cats, saved_at, upgrade = result
+            self.loading = False
+            self.error = None
             if self._is_m3u():
                 self.all_items = items
                 for loaded in _TABS:
                     self._loaded_tabs.add(loaded)
             else:
                 self._tab_items[tab] = items
-                cats = []
-                for c in raw_categories:
-                    cat = _LocalCategory(c.get("name") or "")
-                    cat.id = c.get("id")
-                    cats.append(cat)
                 self._tab_categories[tab] = cats
                 self._loaded_tabs.add(tab)
-            import time as _time
-            self.status = "من الذاكرة الداخلية — آخر تحديث %s — اضغط 0 للتحديث" % \
-                _time.strftime("%d-%m-%Y %H:%M", _time.localtime(saved_at))
+            append_log("cache", "hit tab=%s items=%d cats=%d read_s=%.2f" % (
+                tab, len(items), len(cats), _time.monotonic() - started))
+            self.status = "من ذاكرة الجهاز: %d عنصراً — آخر تحديث %s — اضغط 0 للتحديث" % (
+                len(items),
+                _time.strftime("%d-%m-%Y %H:%M", _time.localtime(saved_at)))
             self._invalidate_items_cache()
             self.refresh()
-            return True
+            # ترقية الصيغة القديمة الثقيلة إلى الخفيفة في الخلفية
+            if upgrade:
+                self._save_to_cache(tab, items, cats)
+
+        self.run_background(work, on_done, executor=self.executor)
+
+    def _read_cache(self, tab: str, key: str):
+        """(items, cats, saved_at) أو None — يُستدعى في خيط خلفية."""
+        try:
+            try:
+                from ..list_cache import load_list
+            except ImportError:
+                from list_cache import load_list  # type: ignore
+            cached = load_list(self.data_dir, key, tab)
+            if not cached:
+                return None
+            raw_items, raw_categories, saved_at = cached
+            if not raw_items:
+                return None
+            src_url = str(getattr(self.media_source, "url", "") or "")
+            if src_url.startswith(("file://", "/")):
+                import os as _os
+                local_path = src_url[7:] if src_url.startswith("file://") else src_url
+                try:
+                    if _os.path.getmtime(local_path) > saved_at:
+                        return None
+                except OSError as exc:
+                    log_exception("MediaScreen cache mtime", exc)
+            fields = MediaItem.__dataclass_fields__
+            defaults = {f: None for f in fields}
+            defaults.update(kind=MediaKind.UNKNOWN, headers={}, extra={})
+            items = []
+            for raw in raw_items:
+                item = object.__new__(MediaItem)
+                data = dict(defaults)
+                data["headers"] = {}
+                data["extra"] = {}
+                for k, v in raw.items():
+                    if k in fields:
+                        data[k] = v
+                data["kind"] = MediaKind.from_value(raw.get("kind", "live"))
+                data["id"] = str(data.get("id") or "")
+                data["name"] = str(data.get("name") or "")
+                item.__dict__.update(data)
+                items.append(item)
+            cats = []
+            for c in raw_categories:
+                cat = _LocalCategory(c.get("name") or "")
+                cat.id = c.get("id")
+                cats.append(cat)
+            return items, cats, saved_at
         except Exception as exc:  # noqa: BLE001
-            log_exception("MediaScreen cache load", exc)
-            return False
+            log_exception("MediaScreen cache read", exc)
+            return None
 
     def _save_to_cache(self, tab: str, items: Any, categories: Any) -> None:
+        """حفظ القائمة في ذاكرة الجهاز في الخلفية (لا تجميد للواجهة)."""
         if not self.data_dir or self.media_source is None:
             return
-        try:
+        items = list(items); categories = list(categories)
+        key = self._cache_key(); data_dir = self.data_dir
+
+        def work():
+            import time as _time
+            started = _time.monotonic()
             try:
                 from ..list_cache import save_list
             except ImportError:
                 from list_cache import save_list  # type: ignore
-            save_list(self.data_dir, self._cache_key(), tab,
-                      list(items), list(categories))
+            size = save_list(data_dir, key, tab, items, categories)
+            append_log("cache", "saved tab=%s items=%d bytes=%d save_s=%.2f" % (
+                tab, len(items), size, _time.monotonic() - started))
+            return size
+
+        def on_done(result, exc):
+            if exc is not None:
+                log_exception("MediaScreen cache save", exc)
+
+        try:
+            self.run_background(work, on_done, executor=self.executor)
         except Exception as exc:  # noqa: BLE001
-            log_exception("MediaScreen cache save", exc)
+            log_exception("MediaScreen cache save start", exc)
 
     def key_0(self) -> Any:
         """0: تحديث القائمة من المصدر بطلب المستخدم وحفظها داخلياً."""
@@ -975,24 +1089,27 @@ class MediaScreen(SafeScreen):
         except ImportError:
             from local_edits import load_edits  # type: ignore
         edits = load_edits(self.data_dir)
-        kept = []
-        for i in items:
-            edit = edits.get("item|%s|%s" % (i.source_id, i.id)) or {}
-            if edit.get("hidden"):
-                continue
-            try:
-                from ..app_settings import load_settings as _ls2
-            except ImportError:
-                from app_settings import load_settings as _ls2  # type: ignore
-            if not _ls2(self.data_dir).get("adult", False):
-                group = (i.group or i.category_name or "").lower()
-                if any(mark in group for mark in
-                       ("adult", "xxx", "+18", "18+", "porn", "كبار")):
+        try:
+            from ..app_settings import load_settings as _ls2
+        except ImportError:
+            from app_settings import load_settings as _ls2  # type: ignore
+        hide_adult = not _ls2(self.data_dir).get("adult", False)
+        if edits or hide_adult:
+            kept = []
+            for i in items:
+                edit = edits.get("item|%s|%s" % (i.source_id, i.id)) or {} \
+                    if edits else {}
+                if edit.get("hidden"):
                     continue
-            if edit.get("name"):
-                i.name = edit["name"]
-            kept.append(i)
-        items = kept
+                if hide_adult:
+                    group = (i.group or i.category_name or "").lower()
+                    if any(mark in group for mark in
+                           ("adult", "xxx", "+18", "18+", "porn", "كبار")):
+                        continue
+                if edit.get("name"):
+                    i.name = edit["name"]
+                kept.append(i)
+            items = kept
         if self.filter_text:
             needle = self.filter_text.lower()
             items = [i for i in items if needle in (i.name or "").lower()]
@@ -1021,7 +1138,7 @@ class MediaScreen(SafeScreen):
         if rows_key == self._rows_cache_key:
             rows = self._rows_cache
         else:
-            rows = [self._row(i) for i in vis]
+            rows = _LazyRows(vis, self._row)
             self._rows_cache_key = rows_key
             self._rows_cache = rows
         return {

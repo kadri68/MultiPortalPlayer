@@ -901,11 +901,13 @@ def sc_raw_direction_keys():
     check(session.movie_selection_opened == 0 and session.service_list_opened == 0,
           "no device windows on raw zap")
     check("player.zap" in open(LOG).read(), "zap logged")
-    # execEnd يفكّ (حوار فوق المشغّل) وexecBegin يعيد الربط
+    # execEnd لا يفكّ (طبقة الترجمة فوق الفيلم كانت تقتل الزر الأزرق)؛
+    # بلا طبقة تمرّ المفاتيح للحوار، وexecBegin يعيد التحكم للمشغّل
     player.execEnd()
-    check(len(raw.bindings) == 0, "player execEnd unbinds raw")
+    check(len(raw.bindings) == 1, "player execEnd keeps raw for overlay blue")
+    check(raw.dispatch(KEY_DOWN, 0) == 0, "dialog above player gets keys")
     player.execBegin()
-    check(len(raw.bindings) == 1, "player execBegin rebinds raw")
+    check(len(raw.bindings) == 1, "player execBegin raw still bound once")
     press_player(player, "cancel")
     check(player.closed_count == 1, "player closed")
     check(len(raw.bindings) == 1, "media raw rebound on return")

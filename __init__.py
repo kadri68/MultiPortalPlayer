@@ -12,7 +12,7 @@ MultiPortalPlayer — إضافة Enigma2 متعددة المصادر (Stalker/Xt
 """
 from __future__ import annotations
 
-__version__ = "2.8.0"
+__version__ = "2.8.7"
 
 try:
     from .models import (  # noqa: F401

@@ -397,7 +397,7 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 SafeScreen._clamp_selected_index(self)
                 SafeScreen._sync_visual_selection(self)
                 return None
-            self._list_rows = list(items)
+            self._list_rows = items if hasattr(items, '__getitem__') else list(items)
             SafeScreen._clamp_selected_index(self)
             # MenuList/eListboxPythonStringContent يتوقع قائمة tuples؛
             # تمرير strings خام قد ينهار في طبقة C++ على بعض الصور.
@@ -662,16 +662,17 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
                 setter(labels[int(focus)])
             row = getattr(self, "_shortcut_row", 0)
             if row == 0:
-                labels = ("1 تفضيل", "7 المفضلة", "2 السجل", "6 مسح",
+                ok_label = "OK فتح" if self.__class__.__name__ == "PortalScreen" else "OK تشغيل"
+                labels = (ok_label, "7 المفضلة", "2 السجل", "6 مسح",
                           "8 بحث", "5 معلومات", "4 مساعدة", "0 تحديث")
                 x, y, w = 36 + int(focus) * 232, 904, 228
             else:
                 if self.__class__.__name__ == "PortalScreen":
                     labels = ("تعديل", "فحص", "استيراد", "ترجمة",
-                              "OK فتح", "MENU إعدادات", "EXIT خروج")
+                              "1 تفضيل", "MENU إعدادات", "EXIT خروج")
                 else:
                     labels = ("تعديل", "تبويب", "تصنيف", "ترجمة",
-                              "OK تشغيل", "MENU إعدادات", "EXIT رجوع")
+                              "1 تفضيل", "MENU إعدادات", "EXIT رجوع")
                 xs = (36, 292, 548, 804, 1060, 1316, 1592)
                 ws = (248, 248, 248, 248, 248, 268, 292)
                 x, y, w = xs[int(focus)], 972, ws[int(focus)]
@@ -695,11 +696,14 @@ class SafeScreen(Screen):  # type: ignore[misc,valid-type]
         self._update_shortcut_focus()
         if getattr(self, "_shortcut_row", 0) == 1:
             names = ["key_red", "key_green", "key_yellow", "key_blue",
-                     "key_ok",
+                     "key_1",
                      "key_menu", "key_cancel"]
             handler = getattr(self, names[int(focus)], None)
         else:
-            handler = getattr(self, "key_%d" % (1, 7, 2, 6, 8, 5, 4, 0)[int(focus)], None)
+            if int(focus) == 0:
+                handler = getattr(self, "key_ok", None)
+            else:
+                handler = getattr(self, "key_%d" % (1, 7, 2, 6, 8, 5, 4, 0)[int(focus)], None)
         if callable(handler):
             return handler()
         return None
